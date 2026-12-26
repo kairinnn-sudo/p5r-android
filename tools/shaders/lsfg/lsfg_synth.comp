@@ -71,9 +71,9 @@ void main() {
     vec4 f1 = textureLod(flow, g_uv + (0.5 - g_alpha) * v0, 0.0);
     vec2 v1 = f1.xy * to_uv;
 
-    // Reject absurd outlier vectors (>22% of screen width in a single frame) to prevent screen-wide tearing.
-    if (dot(v1, v1) > 0.05) v1 = v0;
-    if (dot(v0, v0) > 0.05) v0 = vec2(0.0);
+    // Reject absurd outlier vectors (>12% of screen width in a single frame) to prevent screen-wide tearing.
+    if (dot(v1, v1) > 0.015) v1 = v0;
+    if (dot(v0, v0) > 0.015) v0 = vec2(0.0);
 
     vec3 best_a, best_b;
     float best_err;
@@ -81,31 +81,32 @@ void main() {
     sample_pair(v1, best_a, best_b, best_err, best_in);
     float best_score = best_err;
 
-    // If forward-projected vector differs noticeably from center flow (e.g. object silhouette), test v0 too.
-    vec2 dv = f1.xy - f0.xy;
-    if (dot(dv, dv) > 0.10) {
-        vec3 a, b;
-        float err;
-        vec2 in_ab;
-        sample_pair(v0, a, b, err, in_ab);
-        if (err + 0.003 < best_score) {
-            best_score = err + 0.003;
-            best_err = err;
-            best_a = a;
-            best_b = b;
-            best_in = in_ab;
+    // In Balanced/Quality, if forward-projected vector differs noticeably from center flow, test v0 too.
+    if (pc.quality >= 1) {
+        vec2 dv = f1.xy - f0.xy;
+        if (dot(dv, dv) > 0.12) {
+            vec3 a, b;
+            float err;
+            vec2 in_ab;
+            sample_pair(v0, a, b, err, in_ab);
+            if (err + 0.003 < best_score) {
+                best_score = err + 0.003;
+                best_err = err;
+                best_a = a;
+                best_b = b;
+                best_in = in_ab;
+            }
         }
     }
 
-    // On disagreeing motion edges (Balanced/Quality), check 2-4 immediate flow neighbors for crisp object silhouettes.
-    if (pc.quality >= 1 && best_err > pc.p0 * 0.65) {
+    // In Quality mode on disagreeing motion edges, check 2 horizontal flow neighbors for crisp object silhouettes.
+    if (pc.quality >= 2 && best_err > pc.p0 * 0.75) {
         ivec2 fp = ivec2(g_uv * fsize);
         ivec2 hi = ivec2(fsize) - 1;
-        const ivec2 offs[4] = ivec2[](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
-        int nn = pc.quality >= 2 ? 4 : 2;
-        for (int k = 0; k < nn; k++) {
+        const ivec2 offs[2] = ivec2[](ivec2(-1, 0), ivec2(1, 0));
+        for (int k = 0; k < 2; k++) {
             vec2 vn = texelFetch(flow, clamp(fp + offs[k], ivec2(0), hi), 0).xy * to_uv;
-            if (dot(vn, vn) > 0.05) continue;
+            if (dot(vn, vn) > 0.015) continue;
             vec3 a, b;
             float err;
             vec2 in_ab;
@@ -136,7 +137,7 @@ void main() {
     // Glitch-proof disocclusion / bad-flow fallback: where bidirectional reads still disagree, fade smoothly
     // to the CLEAN UNWARPED frame instead of outputting a wrongly warped pixel!
     float tau = pc.p0;
-    float conf = 1.0 - smoothstep(tau * 1.25, 3.0 * tau, best_err);
+    float conf = 1.0 - smoothstep(tau, 2.4 * tau, best_err);
     vec3 fallback = zero_err < 0.10 ? mix(prev0, curr0, g_alpha) : (g_alpha < 0.5 ? prev0 : curr0);
     vec3 out_rgb = mix(fallback, warped, conf);
     imageStore(dst, p, vec4(out_rgb, 1.0));

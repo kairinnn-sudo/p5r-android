@@ -150,16 +150,11 @@ public:
             plan.alphas[k] = float(k + 1u) / float(plan.active_mult);
         }
 
-        // Distribute generated frames and the real frame evenly across the smoothed native interval.
-        // Generated frame 0 is presented immediately after compute completes; the real frame lands slightly
-        // before the next native frame arrives so it does not collide with frame N+1.
-        const double sub_ns = period_ns_ / double(plan.active_mult);
+        // Distribute generated frames and the real frame evenly within 88% of the smoothed native interval so the
+        // real frame reliably lands on its display vsync BEFORE frame N+1 arrives (preventing real-frame drops).
+        const double sub_ns = (period_ns_ * 0.88) / double(plan.active_mult);
         for (uint32_t i = 0; i < plan.active_mult; i++) {
             uint64_t offset = uint64_t(double(i) * sub_ns);
-            if (i == plan.active_mult - 1u && plan.active_mult > 1u) {
-                const uint64_t max_off = uint64_t(period_ns_ * 0.92);
-                if (offset > max_off) offset = max_off;
-            }
             plan.schedule_ns[i] = now_ns + offset;
         }
 

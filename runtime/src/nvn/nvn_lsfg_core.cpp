@@ -276,7 +276,8 @@ void Engine::release_images() {
         for (auto& i : p) free_image(i);
     for (auto& i : flow_lvl_) free_image(i);
     free_image(flow_f_);
-    for (auto& i : out_) free_image(i);
+    for (auto& bank : out_)
+        for (auto& i : bank) free_image(i);
     if (pool_) vk_.DestroyDescriptorPool(device_, pool_, nullptr);
     pool_ = VK_NULL_HANDLE;
     std::memset(sets_, 0, sizeof sets_);
@@ -296,11 +297,11 @@ bool Engine::configure(uint32_t width, uint32_t height, uint32_t outputs, Qualit
         return true;
     release_images();
     quality_ = quality, view_format_ = view_format, swap_rb_ = swap_rb;
-    // Flow pyramid level 0 sizing by mobile GPU pixel budget (independent of 540p/720p/1080p render scale):
-    //   Performance: <= 320px wide (1/4 at 720p) with 1-step diamond flow & 5-tap filter (~2-3 ms on Mali-G57)
-    //   Balanced:    <= 320px wide (1/4 at 720p) with 2-step diamond flow & 3x3 filter (~3-5 ms on Mali-G57)
-    //   Quality:     <= 480px wide (~480x270) with 3-step diamond flow & edge refinement for flagship GPUs
-    const uint32_t max_lw = quality == Quality::Quality ? 480u : 320u;
+    // Flow pyramid level 0 sizing by mobile GPU pixel budget (independent of 540p/720p/1080p/ultrawide):
+    //   Performance: <= 240px wide — ultra-light (<2 ms on 2-core Mali-G57 MC2)
+    //   Balanced:    <= 320px wide — sweet spot for mid-range Mali / Adreno
+    //   Quality:     <= 384px wide — sharper fine-scale flow without stalling mid-range GPUs
+    const uint32_t max_lw = quality == Quality::Quality ? 384u : (quality == Quality::Balanced ? 320u : 240u);
     uint32_t w0 = std::max(16u, (width + 1u) / 2u);
     uint32_t h0 = std::max(16u, (height + 1u) / 2u);
     if (w0 > max_lw) {
@@ -323,9 +324,10 @@ bool Engine::configure(uint32_t width, uint32_t height, uint32_t outputs, Qualit
     for (uint32_t l = 0; l < kLevels; l++)
         ok = ok && make_image(flow_lvl_[l], lw_[l], lh_[l], VK_FORMAT_R16G16B16A16_SFLOAT, work, VK_FORMAT_UNDEFINED);
     ok = ok && make_image(flow_f_, lw_[0], lh_[0], VK_FORMAT_R16G16B16A16_SFLOAT, work, VK_FORMAT_UNDEFINED);
-    for (uint32_t k = 0; k < outputs; k++)
-        ok = ok && make_image(out_[k], width, height, VK_FORMAT_R8G8B8A8_UNORM,
-                              work | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, view_format);
+    for (uint32_t p = 0; p < 2; p++)
+        for (uint32_t k = 0; k < outputs; k++)
+            ok = ok && make_image(out_[p][k], width, height, VK_FORMAT_R8G8B8A8_UNORM,
+                                  work | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, view_format);
     width_ = width, height_ = height, outputs_ = outputs;
     ok = ok && make_sets();
     if (!ok) {
@@ -401,7 +403,7 @@ bool Engine::make_sets() {
         write({s.scene, {&flow_lvl_[2], &pyr_[q][2], &pyr_[p][2], nullptr}, nullptr, true});
         for (uint32_t k = 0; k < outputs_; k++) {
             if (!alloc(s.synth[k])) return false;
-            write({s.synth[k], {&in_[q], &in_[p], &flow_f_, nullptr}, &out_[k], true});
+            write({s.synth[k], {&in_[q], &in_[p], &flow_f_, nullptr}, &out_[p][k], true});
         }
     }
     return true;
@@ -471,7 +473,7 @@ uint32_t Engine::record(VkCommandBuffer cb, const float* alphas, uint32_t count)
         to_layout(cb, in_[q], VK_IMAGE_LAYOUT_GENERAL);
         for (uint32_t l = 0; l < kLevels; l++) to_layout(cb, flow_lvl_[l], VK_IMAGE_LAYOUT_GENERAL);
         to_layout(cb, flow_f_, VK_IMAGE_LAYOUT_GENERAL);
-        for (uint32_t k = 0; k < count; k++) to_layout(cb, out_[k], VK_IMAGE_LAYOUT_GENERAL);
+        for (uint32_t k = 0; k < count; k++) to_layout(cb, out_[p][k], VK_IMAGE_LAYOUT_GENERAL);
     }
     const Sets& s = sets_[p];
     const int luma_mode = (width_ >= lw_[0] * 3u) ? 4 : 2;
@@ -513,8 +515,9 @@ uint32_t Engine::record(VkCommandBuffer cb, const float* alphas, uint32_t count)
 void Engine::prepare_for_present(VkCommandBuffer cb, uint32_t count) {
     if (!configured()) return;
     count = std::min(count, outputs_);
-    to_layout(cb, last_input(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    for (uint32_t k = 0; k < count; k++) to_layout(cb, out_[k], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    const uint32_t prev = cur_ ^ 1;
+    to_layout(cb, in_[prev], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    for (uint32_t k = 0; k < count; k++) to_layout(cb, out_[prev][k], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
 double Engine::gpu_ms() {

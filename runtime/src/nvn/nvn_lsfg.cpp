@@ -500,7 +500,9 @@ void pacer_thread_fn() {
             }
         }
 
-        // Re-lock g_pacer.mtx for the short record + vkQueueSubmit + vkQueuePresentKHR critical section.
+        // Re-lock g_pacer.mtx ONLY for the fast record + vkQueueSubmit (~0.15 ms); NEVER hold g_pacer.mtx across
+        // vkQueuePresentKHR (which can block on Android/Mali FIFO BufferQueues and stall the replay thread!).
+        bool submitted = false;
         bool presented = false;
         bool was_generated = false;
         VkResult pr = VK_SUCCESS;
@@ -574,24 +576,29 @@ void pacer_thread_fn() {
                 si.pSignalSemaphores = &g_pacer.vk.rendered[slot];
 
                 p_vkResetFences(d, 1, &g_pacer.vk.fences[slot]);
-                VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-                pi.waitSemaphoreCount = 1;
-                pi.pWaitSemaphores = &g_pacer.vk.rendered[slot];
-                pi.swapchainCount = 1;
-                pi.pSwapchains = &sc;
-                pi.pImageIndices = &sc_index;
-
                 {
                     std::lock_guard<std::mutex> qlk(vk_queue_lock());
                     sr = p_vkQueueSubmit(vk_queue(), 1, &si, g_pacer.vk.fences[slot]);
                     if (sr == VK_ERROR_DEVICE_LOST) gpu_hung("lsfg vkQueueSubmit");
                     if (sr == VK_SUCCESS) {
                         g_pacer.vk.fence_in_flight[slot] = true;
-                        pr = p_vkQueuePresentKHR(vk_queue(), &pi);
-                        presented = (pr >= 0);
+                        submitted = true;
                     }
                 }
             }
+        }
+
+        // Present OUTSIDE g_pacer.mtx (and with a separate short queue lock) so gpu_present() is never blocked.
+        if (submitted) {
+            VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+            pi.waitSemaphoreCount = 1;
+            pi.pWaitSemaphores = &g_pacer.vk.rendered[slot];
+            pi.swapchainCount = 1;
+            pi.pSwapchains = &sc;
+            pi.pImageIndices = &sc_index;
+            std::lock_guard<std::mutex> qlk(vk_queue_lock());
+            pr = p_vkQueuePresentKHR(vk_queue(), &pi);
+            presented = (pr >= 0);
         }
 
         if (sr != VK_SUCCESS) {
@@ -901,11 +908,13 @@ void lsfg_begin_frame() {
     uint32_t prev_dropped = 0;
     {
         std::unique_lock<std::mutex> lk(g_pacer.mtx);
-        // Gentle display backpressure: if lsfg-pacer is actively presenting frame 0 of the previous batch,
-        // wait briefly so the GPU queue does not pile up multiple unpresented frames on slower mobile GPUs.
-        if (g_pacer.running && g_pacer.batch.valid && g_pacer.next_index == 0 && g_pacer.in_present_step) {
-            g_pacer.cv.wait_for(lk, std::chrono::milliseconds(25), [] {
-                return g_pacer.stop || g_pacer.paused || !g_pacer.in_present_step || g_pacer.next_index > 0;
+        // Gentle display backpressure: if lsfg-pacer is actively presenting a frame from the previous batch
+        // (especially the real frame), wait briefly (up to 10 ms) so real frames are not dropped prematurely.
+        if (g_pacer.running && g_pacer.batch.valid && g_pacer.next_index < g_pacer.batch.frame_count &&
+            g_pacer.in_present_step) {
+            g_pacer.cv.wait_for(lk, std::chrono::milliseconds(10), [] {
+                return g_pacer.stop || g_pacer.paused || !g_pacer.in_present_step ||
+                       g_pacer.next_index >= g_pacer.batch.frame_count;
             });
         }
         if (g_pacer.batch.valid) {

@@ -1202,6 +1202,7 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
     if (use_lsfg && !g_lsfg_was_on) {
         g_lsfg_was_on = true;
         if (async_gpu()) frame_wait_all();
+        if (g_sc_images.size() < 4 && !make_swapchain()) return;
         lsfg_resume();
     } else if (!use_lsfg && g_lsfg_was_on) {
         g_lsfg_was_on = false;

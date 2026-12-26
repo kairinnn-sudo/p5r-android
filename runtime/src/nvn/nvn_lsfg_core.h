@@ -92,11 +92,12 @@ public:
     void reset_history() { have_prev_ = false; }
     bool has_history() const { return have_prev_; }
 
-    // Output k (GENERAL after record()). prepare_for_present() transitions the active real frame and outputs to
+    // Output k of the most recently recorded frame (double-buffered by parity so frame N+1 compute never races
+    // with frame N presentation). prepare_for_present() transitions the active real frame and outputs to
     // SHADER_READ_ONLY_OPTIMAL so the present pass can sample them with optimal cache/compression.
-    Image& output(uint32_t k) { return out_[k]; }
+    Image& output(uint32_t k) { return out_[cur_ ^ 1][k]; }
     Image& last_input() { return in_[cur_ ^ 1]; }
-    void set_output_layout(uint32_t k, VkImageLayout layout) { out_[k].layout = layout; }
+    void set_output_layout(uint32_t k, VkImageLayout layout) { out_[cur_ ^ 1][k].layout = layout; }
     void prepare_for_present(VkCommandBuffer cb, uint32_t count);
     VkBuffer scene_buffer() const { return scene_buf_; }
 
@@ -134,8 +135,8 @@ private:
     uint64_t query_frame_[kQuerySlots] = {};  // the frame recorded into each slot (0: none pending)
     double gpu_ms_ = -1.0;
 
-    // Images: two inputs and two pyramids (previous / current alternate), flow per level, the filtered field, outputs.
-    Image in_[2], pyr_[2][kLevels], flow_lvl_[kLevels], flow_f_, out_[kMaxOutputs];
+    // Images: two inputs, two pyramids, and two output banks (alternating by parity) so present never races compute.
+    Image in_[2], pyr_[2][kLevels], flow_lvl_[kLevels], flow_f_, out_[2][kMaxOutputs];
     VkBuffer scene_buf_ = VK_NULL_HANDLE;
     VkDeviceMemory scene_mem_ = VK_NULL_HANDLE;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
