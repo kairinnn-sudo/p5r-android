@@ -167,6 +167,7 @@ struct PacerVk {
     VkDescriptorSet set_src[kPacerSlots] = {};
     VkDescriptorSet set_hud[kPacerSlots] = {};
     VkDescriptorSet set_toast[kPacerSlots] = {};
+    bool fence_in_flight[kPacerSlots] = {};
     uint32_t next_slot = 0;
 
     bool ensure_init() {
@@ -181,12 +182,16 @@ struct PacerVk {
         VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         pci.queueFamilyIndex = vk_queue_family();
-        if (p_vkCreateCommandPool(d, &pci, nullptr, &pool) != VK_SUCCESS) return false;
+        if (VkResult r = p_vkCreateCommandPool(d, &pci, nullptr, &pool); r != VK_SUCCESS) {
+            log("lsfg: pacer CreateCommandPool failed (%d)", int(r));
+            return false;
+        }
         VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         cai.commandPool = pool;
         cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cai.commandBufferCount = kPacerSlots;
-        if (p_vkAllocateCommandBuffers(d, &cai, cbs) != VK_SUCCESS) {
+        if (VkResult r = p_vkAllocateCommandBuffers(d, &cai, cbs); r != VK_SUCCESS) {
+            log("lsfg: pacer AllocateCommandBuffers failed (%d)", int(r));
             destroy();
             return false;
         }
@@ -194,9 +199,11 @@ struct PacerVk {
         fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         for (uint32_t i = 0; i < kPacerSlots; i++) {
+            fence_in_flight[i] = false;
             if (p_vkCreateFence(d, &fci, nullptr, &fences[i]) != VK_SUCCESS ||
                 p_vkCreateSemaphore(d, &sci, nullptr, &acquired[i]) != VK_SUCCESS ||
                 p_vkCreateSemaphore(d, &sci, nullptr, &rendered[i]) != VK_SUCCESS) {
+                log("lsfg: pacer sync object creation failed (slot %u)", i);
                 destroy();
                 return false;
             }
@@ -205,7 +212,8 @@ struct PacerVk {
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size = uint64_t(kPacerSlots) * kPacerUboStride;
         bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-        if (p_vkCreateBuffer(d, &bi, nullptr, &ubo_buf) != VK_SUCCESS) {
+        if (VkResult r = p_vkCreateBuffer(d, &bi, nullptr, &ubo_buf); r != VK_SUCCESS) {
+            log("lsfg: pacer CreateBuffer(ubo) failed (%d)", int(r));
             destroy();
             return false;
         }
@@ -219,6 +227,7 @@ struct PacerVk {
         if (p_vkAllocateMemory(d, &ai, nullptr, &ubo_mem) != VK_SUCCESS ||
             p_vkBindBufferMemory(d, ubo_buf, ubo_mem, 0) != VK_SUCCESS ||
             p_vkMapMemory(d, ubo_mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) {
+            log("lsfg: pacer UBO memory alloc/map failed");
             destroy();
             return false;
         }
@@ -269,11 +278,17 @@ struct PacerVk {
         desc_layout = lay;
     }
 
-    void wait_all_fences() {
-        if (!ready) return;
+    void wait_slot_fence(uint32_t slot) {
+        if (!ready || !fence_in_flight[slot]) return;
         VkDevice d = vk_device();
         if (!d) return;
-        p_vkWaitForFences(d, kPacerSlots, fences, VK_TRUE, 2'000'000'000ull);
+        p_vkWaitForFences(d, 1, &fences[slot], VK_TRUE, 500'000'000ull);
+        fence_in_flight[slot] = false;
+    }
+
+    void wait_all_fences() {
+        if (!ready) return;
+        for (uint32_t i = 0; i < kPacerSlots; i++) wait_slot_fence(i);
     }
 
     void destroy() {
@@ -303,6 +318,7 @@ struct PacerState {
     bool paused = false;
     bool in_present_step = false;
     std::atomic<bool> swapchain_remake{false};
+    std::atomic<bool> failed{false};
 
     uint64_t generation = 0;
     LsfgBatch batch{};
@@ -368,6 +384,7 @@ void pacer_thread_fn() {
     pthread_setname_np(pthread_self(), "lsfg-pacer");
 #endif
     plat::perf_hint_thread();
+    uint32_t consecutive_errors = 0;
 
     while (true) {
         uint64_t expected_gen = 0;
@@ -420,7 +437,10 @@ void pacer_thread_fn() {
 
         VkDevice d = vk_device();
         VkSwapchainKHR sc = vk_swapchain();
-        if (!d || !sc || !g_pacer.vk.ensure_init()) {
+        if (!d || !sc || !g_pacer.vk.ready) {
+            log("lsfg: pacer unavailable (device=%p, swapchain=%p, vk_ready=%d)", (void*)d, (void*)sc,
+                int(g_pacer.vk.ready));
+            g_pacer.failed.store(true, std::memory_order_release);
             std::lock_guard<std::mutex> lk(g_pacer.mtx);
             g_pacer.batch.valid = false;
             g_pacer.in_present_step = false;
@@ -438,18 +458,32 @@ void pacer_thread_fn() {
         } else {
             slot = g_pacer.vk.next_slot % kPacerSlots;
             g_pacer.vk.next_slot++;
-            // Wait for this slot's previous present CB to finish before reusing its semaphores/command buffer.
-            p_vkWaitForFences(d, 1, &g_pacer.vk.fences[slot], VK_TRUE, 200'000'000ull);
+            g_pacer.vk.wait_slot_fence(slot);
             VkResult ar = p_vkAcquireNextImageKHR(d, sc, 100'000'000ull, g_pacer.vk.acquired[slot], VK_NULL_HANDLE,
                                                   &sc_index);
             if (ar == VK_TIMEOUT || ar == VK_NOT_READY) {
+                consecutive_errors++;
+                if (consecutive_errors == 1 || consecutive_errors % 10 == 0)
+                    log("lsfg: pacer vkAcquireNextImageKHR timeout/not_ready (%d, streak=%u)", int(ar),
+                        consecutive_errors);
+                if (consecutive_errors >= 12) {
+                    log("lsfg: pacer acquire stalled repeatedly; falling back to native present");
+                    g_pacer.failed.store(true, std::memory_order_release);
+                }
                 continue;
             }
-            if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
+            if (ar == VK_ERROR_OUT_OF_DATE_KHR || ar == VK_ERROR_SURFACE_LOST_KHR) {
+                log("lsfg: pacer vkAcquireNextImageKHR -> %d, requesting swapchain remake", int(ar));
                 g_pacer.swapchain_remake.store(true, std::memory_order_release);
                 continue;
             }
             if (ar < 0) {
+                consecutive_errors++;
+                log("lsfg: pacer vkAcquireNextImageKHR failed (%d, streak=%u)", int(ar), consecutive_errors);
+                if (consecutive_errors >= 6) {
+                    log("lsfg: pacer acquire errors; falling back to native present");
+                    g_pacer.failed.store(true, std::memory_order_release);
+                }
                 continue;
             }
         }
@@ -458,6 +492,7 @@ void pacer_thread_fn() {
         bool presented = false;
         bool was_generated = false;
         VkResult pr = VK_SUCCESS;
+        VkResult sr = VK_SUCCESS;
         {
             std::lock_guard<std::mutex> lk(g_pacer.mtx);
             if (g_pacer.stop || g_pacer.paused || !g_pacer.batch.valid || g_pacer.generation != expected_gen ||
@@ -536,9 +571,10 @@ void pacer_thread_fn() {
 
                 {
                     std::lock_guard<std::mutex> qlk(vk_queue_lock());
-                    VkResult sr = p_vkQueueSubmit(vk_queue(), 1, &si, g_pacer.vk.fences[slot]);
+                    sr = p_vkQueueSubmit(vk_queue(), 1, &si, g_pacer.vk.fences[slot]);
                     if (sr == VK_ERROR_DEVICE_LOST) gpu_hung("lsfg vkQueueSubmit");
                     if (sr == VK_SUCCESS) {
+                        g_pacer.vk.fence_in_flight[slot] = true;
                         pr = p_vkQueuePresentKHR(vk_queue(), &pi);
                         presented = (pr >= 0);
                     }
@@ -546,10 +582,20 @@ void pacer_thread_fn() {
             }
         }
 
-        if (pr == VK_ERROR_OUT_OF_DATE_KHR) {
+        if (sr != VK_SUCCESS) {
+            consecutive_errors++;
+            log("lsfg: pacer vkQueueSubmit failed (%d, streak=%u)", int(sr), consecutive_errors);
+            if (consecutive_errors >= 6) g_pacer.failed.store(true, std::memory_order_release);
+        } else if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_ERROR_SURFACE_LOST_KHR) {
+            log("lsfg: pacer vkQueuePresentKHR -> %d, requesting swapchain remake", int(pr));
             g_pacer.swapchain_remake.store(true, std::memory_order_release);
+        } else if (pr < 0) {
+            consecutive_errors++;
+            log("lsfg: pacer vkQueuePresentKHR failed (%d, streak=%u)", int(pr), consecutive_errors);
+            if (consecutive_errors >= 6) g_pacer.failed.store(true, std::memory_order_release);
         }
         if (presented) {
+            consecutive_errors = 0;
             const uint64_t now = plat::monotonic_ns();
             std::lock_guard<std::mutex> slk(g_stats_mtx);
             g_rate_total_presents++;
@@ -574,29 +620,77 @@ bool ensure_engine_init() {
     g_engine_attempted = true;
     auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(vk_gipa());
     lsfg::Dispatch vk{};
-    if (!vk.load(gipa, vk_instance()) ||
+    if (!vk.load(gipa, vk_instance(), vk_device()) ||
         !g_engine.init(vk, vk_instance(), vk_physical(), vk_device(), pipeline_cache(), vk_queue_timestamp_bits())) {
         g_engine_unsupported = true;
-        log("lsfg: GPU lacks required Vulkan compute/storage image capabilities; frame generation disabled");
+        log("lsfg: GPU init failed (%s); frame generation disabled",
+            g_engine.last_error()[0] ? g_engine.last_error() : "dispatch load failed");
         std::lock_guard<std::mutex> slk(g_stats_mtx);
         g_stats.unsupported = true;
         return false;
     }
     if (!g_logged_caps) {
         const auto& caps = g_engine.caps();
-        log("lsfg: initialized on %s (storage_rgba8=%d, storage_rgba16f=%d, linear_rgba16f=%d, timestamps=%d, view_usage=%d)",
+        log("lsfg: initialized on %s (storage_rgba8=%d, storage_rgba16f=%d, linear_rgba16f=%d, timestamps=%d, view_usage=%d, fmt_list=%d)",
             caps.device_name, int(caps.storage_rgba8), int(caps.storage_rgba16f), int(caps.linear_rgba16f),
-            int(caps.timestamps), int(caps.view_usage));
+            int(caps.timestamps), int(caps.view_usage), int(caps.format_list));
         g_logged_caps = true;
     }
     return true;
+}
+
+VkFormat g_last_view_fmt = VK_FORMAT_UNDEFINED;
+bool g_last_swap_rb = false;
+uint64_t g_alloc_fail_logs = 0;
+
+void resolve_src_format_and_crop(const GpuImage& src, const int32_t* crop, int32_t& cx, int32_t& cy, int32_t& cw,
+                                 int32_t& ch, bool& direct_copy, bool& swap_rb, VkFormat& view_fmt) {
+    cx = 0;
+    cy = 0;
+    cw = int32_t(src.width);
+    ch = int32_t(src.height);
+    if (crop && crop[2] > 0 && crop[3] > 0 && crop[0] >= 0 && crop[1] >= 0 &&
+        crop[0] + crop[2] <= int32_t(src.width) && crop[1] + crop[3] <= int32_t(src.height)) {
+        cx = crop[0];
+        cy = crop[1];
+        cw = crop[2];
+        ch = crop[3];
+    }
+    direct_copy = false;
+    swap_rb = false;
+    view_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    switch (src.format) {
+        case VK_FORMAT_R8G8B8A8_UNORM:
+            direct_copy = true;
+            view_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+            break;
+        case VK_FORMAT_R8G8B8A8_SRGB:
+            direct_copy = true;
+            view_fmt = VK_FORMAT_R8G8B8A8_SRGB;
+            break;
+        case VK_FORMAT_B8G8R8A8_UNORM:
+            direct_copy = true;
+            swap_rb = true;
+            view_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+            break;
+        case VK_FORMAT_B8G8R8A8_SRGB:
+            direct_copy = true;
+            swap_rb = true;
+            view_fmt = VK_FORMAT_B8G8R8A8_SRGB;
+            break;
+        default:
+            direct_copy = false;
+            view_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+            break;
+    }
 }
 
 }  // namespace
 
 bool lsfg_enabled() {
     current_config();
-    return g_cfg_enabled.load(std::memory_order_acquire) && !g_engine_unsupported;
+    return g_cfg_enabled.load(std::memory_order_acquire) && !g_engine_unsupported &&
+           !g_pacer.failed.load(std::memory_order_acquire);
 }
 
 bool lsfg_stats_wanted() {
@@ -617,9 +711,12 @@ uint32_t lsfg_target_fps() {
 void lsfg_reload_config() {
     g_cfg_gen.fetch_add(1, std::memory_order_release);
     const LsfgConfig c = current_config();
+    if (c.enabled) {
+        g_pacer.failed.store(false, std::memory_order_release);
+    }
     {
         std::lock_guard<std::mutex> slk(g_stats_mtx);
-        g_stats.enabled = c.enabled && !g_engine_unsupported;
+        g_stats.enabled = c.enabled && !g_engine_unsupported && !g_pacer.failed.load(std::memory_order_acquire);
         g_stats.show_stats = c.show_stats;
         g_stats.adaptive = c.adaptive;
         g_stats.requested_mult = c.mult;
@@ -678,6 +775,8 @@ void lsfg_flush_and_pause() {
             p_vkDeviceWaitIdle(vk_device());
         }
         g_engine.release_images();
+        g_last_view_fmt = VK_FORMAT_UNDEFINED;
+        g_last_swap_rb = false;
         g_ctrl.reset();
         std::lock_guard<std::mutex> slk(g_stats_mtx);
         g_stats.vram_bytes = 0;
@@ -708,10 +807,81 @@ void lsfg_shutdown() {
     g_pacer.running = false;
     g_pacer.vk.destroy();
     g_engine.destroy();
+    g_last_view_fmt = VK_FORMAT_UNDEFINED;
+    g_last_swap_rb = false;
 }
 
 bool lsfg_take_swapchain_remake() {
     return g_pacer.swapchain_remake.exchange(false, std::memory_order_acq_rel);
+}
+
+bool lsfg_prepare_frame(const GpuImage& src, const int32_t* crop) {
+    const LsfgConfig cfg = current_config();
+    if (!cfg.enabled || g_engine_unsupported || g_pacer.failed.load(std::memory_order_acquire)) return false;
+    if (!ensure_engine_init()) return false;
+
+    int32_t cx = 0, cy = 0, cw = 0, ch = 0;
+    bool direct_copy = false, swap_rb = false;
+    VkFormat view_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    resolve_src_format_and_crop(src, crop, cx, cy, cw, ch, direct_copy, swap_rb, view_fmt);
+    if (cw < 16 || ch < 16) return false;
+
+    const uint32_t max_outputs = std::clamp<uint32_t>(cfg.mult - 1u, 1u, lsfg::Engine::kMaxOutputs);
+    const bool need_reconfig = !g_engine.configured() || g_engine.width() != uint32_t(cw) ||
+                               g_engine.height() != uint32_t(ch) || g_engine.outputs() != max_outputs ||
+                               g_engine.quality() != cfg.quality || g_last_view_fmt != view_fmt ||
+                               g_last_swap_rb != swap_rb;
+    if (need_reconfig) {
+        // Drain any in-flight pacer step before recreating LSFG compute/output images.
+        {
+            std::unique_lock<std::mutex> lk(g_pacer.mtx);
+            g_pacer.generation++;
+            g_pacer.batch.valid = false;
+            g_pacer.cv.notify_all();
+            if (g_pacer.running) {
+                g_pacer.cv.wait(lk, [] { return !g_pacer.in_present_step; });
+            }
+        }
+        g_pacer.vk.wait_all_fences();
+        if (g_engine.configured()) {
+            std::lock_guard<std::mutex> qlk(vk_queue_lock());
+            p_vkDeviceWaitIdle(vk_device());
+        }
+        if (!g_engine.configure(uint32_t(cw), uint32_t(ch), max_outputs, cfg.quality, view_fmt, swap_rb)) {
+            if (++g_alloc_fail_logs <= 5 || g_alloc_fail_logs % 120 == 0) {
+                log("lsfg: failed to allocate %dx%d (%u outputs, %s, src_fmt=%d): %s", cw, ch, max_outputs,
+                    lsfg::quality_name(cfg.quality), int(src.format),
+                    g_engine.last_error()[0] ? g_engine.last_error() : "unknown");
+            }
+            return false;
+        }
+        g_last_view_fmt = view_fmt;
+        g_last_swap_rb = swap_rb;
+        log("lsfg: configured %dx%d, up to %ux (%s, src_fmt=%d, alt_view=%d), VRAM %.2f MB", cw, ch, cfg.mult,
+            lsfg::quality_name(cfg.quality), int(src.format), int(g_engine.output(0).alt_view != VK_NULL_HANDLE),
+            double(g_engine.vram_bytes()) / (1024.0 * 1024.0));
+    }
+
+    // Initialize or refresh pacer Vulkan resources under lock before starting/waking lsfg-pacer.
+    {
+        std::unique_lock<std::mutex> lk(g_pacer.mtx);
+        if (!g_pacer.vk.ready) {
+            if (!g_pacer.vk.ensure_init()) {
+                g_pacer.failed.store(true, std::memory_order_release);
+                return false;
+            }
+        } else if (VkDescriptorSetLayout lay = present_pass_set_layout(); lay && lay != g_pacer.vk.desc_layout) {
+            g_pacer.generation++;
+            g_pacer.batch.valid = false;
+            if (g_pacer.running) {
+                g_pacer.cv.wait(lk, [] { return !g_pacer.in_present_step; });
+            }
+            g_pacer.vk.wait_all_fences();
+            g_pacer.vk.rebuild_descriptors(lay);
+        }
+    }
+    ensure_pacer_started();
+    return true;
 }
 
 void lsfg_begin_frame() {
@@ -742,69 +912,15 @@ void lsfg_begin_frame() {
 bool lsfg_record_compute(VkCommandBuffer cb, GpuImage& src, const int32_t* crop, uint64_t origin_ns, LsfgBatch& out) {
     out = LsfgBatch{};
     const LsfgConfig cfg = current_config();
-    if (!cfg.enabled || g_engine_unsupported) return false;
-    if (!ensure_engine_init()) return false;
-    ensure_pacer_started();
+    if (!cfg.enabled || g_engine_unsupported || g_pacer.failed.load(std::memory_order_acquire) ||
+        !g_engine.configured())
+        return false;
 
-    // Determine crop rectangle within the window texture.
-    int32_t cx = 0, cy = 0, cw = int32_t(src.width), ch = int32_t(src.height);
-    if (crop && crop[2] > 0 && crop[3] > 0 && crop[0] >= 0 && crop[1] >= 0 &&
-        crop[0] + crop[2] <= int32_t(src.width) && crop[1] + crop[3] <= int32_t(src.height)) {
-        cx = crop[0];
-        cy = crop[1];
-        cw = crop[2];
-        ch = crop[3];
-    }
-    if (cw < 16 || ch < 16) return false;
-
-    // Preserve sRGB / BGRA color semantics without re-encoding whenever the window texture is 32-bit 4-channel.
-    bool direct_copy = false;
-    bool swap_rb = false;
+    int32_t cx = 0, cy = 0, cw = 0, ch = 0;
+    bool direct_copy = false, swap_rb = false;
     VkFormat view_fmt = VK_FORMAT_R8G8B8A8_UNORM;
-    switch (src.format) {
-        case VK_FORMAT_R8G8B8A8_UNORM:
-            direct_copy = true;
-            view_fmt = VK_FORMAT_R8G8B8A8_UNORM;
-            break;
-        case VK_FORMAT_R8G8B8A8_SRGB:
-            direct_copy = true;
-            view_fmt = VK_FORMAT_R8G8B8A8_SRGB;
-            break;
-        case VK_FORMAT_B8G8R8A8_UNORM:
-            direct_copy = true;
-            swap_rb = true;
-            view_fmt = VK_FORMAT_B8G8R8A8_UNORM;
-            break;
-        case VK_FORMAT_B8G8R8A8_SRGB:
-            direct_copy = true;
-            swap_rb = true;
-            view_fmt = VK_FORMAT_B8G8R8A8_SRGB;
-            break;
-        default:
-            direct_copy = false;
-            view_fmt = VK_FORMAT_R8G8B8A8_UNORM;
-            break;
-    }
-
-    const uint32_t max_outputs = std::clamp<uint32_t>(cfg.mult - 1u, 1u, lsfg::Engine::kMaxOutputs);
-    const bool need_reconfig = !g_engine.configured() || g_engine.width() != uint32_t(cw) ||
-                               g_engine.height() != uint32_t(ch) || g_engine.outputs() != max_outputs ||
-                               g_engine.quality() != cfg.quality;
-    if (need_reconfig) {
-        // Wait for any in-flight pacer present before resizing/recreating LSFG images.
-        g_pacer.vk.wait_all_fences();
-        if (g_engine.configured()) {
-            std::lock_guard<std::mutex> qlk(vk_queue_lock());
-            p_vkDeviceWaitIdle(vk_device());
-        }
-        if (!g_engine.configure(uint32_t(cw), uint32_t(ch), max_outputs, cfg.quality, view_fmt, swap_rb)) {
-            log("lsfg: failed to allocate %dx%d (%u outputs, %s) images", cw, ch, max_outputs,
-                lsfg::quality_name(cfg.quality));
-            return false;
-        }
-        log("lsfg: configured %dx%d, up to %ux (%s), VRAM %.2f MB", cw, ch, cfg.mult,
-            lsfg::quality_name(cfg.quality), double(g_engine.vram_bytes()) / (1024.0 * 1024.0));
-    }
+    resolve_src_format_and_crop(src, crop, cx, cy, cw, ch, direct_copy, swap_rb, view_fmt);
+    if (cw < 16 || ch < 16 || g_engine.width() != uint32_t(cw) || g_engine.height() != uint32_t(ch)) return false;
 
     // Plan multiplier, temporal alpha ratios, and evenly distributed sub-frame schedule.
     const uint64_t now_ns = plat::monotonic_ns();

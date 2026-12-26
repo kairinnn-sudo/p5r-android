@@ -1401,6 +1401,19 @@ void apply_display_mode_ui(JNIEnv* env, jobject act) {
     }
     if (env->ExceptionCheck()) env->ExceptionClear();
     env->DeleteLocalRef(actc);
+    // Sync ANativeWindow_setFrameRateWithChangeStrategy now that true panel max_hz is known.
+    if (ANativeWindow* w = nx::plat::g_window.load(std::memory_order_acquire)) {
+        using SetFrameRateStrategy = int32_t (*)(ANativeWindow*, float, int8_t, int8_t);
+        static void* lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        static const auto set_always = reinterpret_cast<SetFrameRateStrategy>(
+            lib ? dlsym(lib, "ANativeWindow_setFrameRateWithChangeStrategy") : nullptr);
+        const char* lsfg = getenv("NX_LSFG");
+        const bool lsfg_on = lsfg && (lsfg[0] == '1' || lsfg[0] == 't' || lsfg[0] == 'T');
+        const float hz = compute_target_window_hz();
+        if (set_always && hz > 0.0f) {
+            set_always(w, hz, lsfg_on ? 0 : 1, 1);
+        }
+    }
     nx::log("android: display refresh cur=%.0f Hz, max=%.0f Hz, modeId=%d (%.0f Hz)", double(cur_hz),
             double(max_hz), best_mode_id, double(best_mode_hz));
 }

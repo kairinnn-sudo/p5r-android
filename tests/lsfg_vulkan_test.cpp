@@ -522,7 +522,7 @@ int main(int argc, char** argv) {
     }
 
     nx::lsfg::Dispatch disp{};
-    if (!disp.load(vk.gipa, vk.instance)) {
+    if (!disp.load(vk.gipa, vk.instance, vk.device)) {
         std::fprintf(stderr, "FAIL: Could not load LSFG Vulkan dispatch table\n");
         vk.destroy();
         return 1;
@@ -530,13 +530,14 @@ int main(int argc, char** argv) {
 
     nx::lsfg::Engine eng;
     if (!eng.init(disp, vk.instance, vk.physical, vk.device, VK_NULL_HANDLE, vk.ts_bits)) {
-        std::fprintf(stderr, "FAIL: LSFG Engine::init() failed on device\n");
+        std::fprintf(stderr, "FAIL: LSFG Engine::init() failed on device (%s)\n", eng.last_error());
         vk.destroy();
         return 1;
     }
-    std::printf("Vulkan Device: %s (storage_rgba8=%d, storage_rgba16f=%d, linear_rgba16f=%d, timestamps=%d)\n",
+    std::printf("Vulkan Device: %s (storage_rgba8=%d, storage_rgba16f=%d, linear_rgba16f=%d, timestamps=%d, view_usage=%d, fmt_list=%d)\n",
                 eng.caps().device_name, int(eng.caps().storage_rgba8), int(eng.caps().storage_rgba16f),
-                int(eng.caps().linear_rgba16f), int(eng.caps().timestamps));
+                int(eng.caps().linear_rgba16f), int(eng.caps().timestamps), int(eng.caps().view_usage),
+                int(eng.caps().format_list));
 
     const uint32_t W = 640, H = 360;
     if (!eng.configure(W, H, 3, nx::lsfg::Quality::Balanced, VK_FORMAT_R8G8B8A8_UNORM, false)) {
@@ -681,6 +682,31 @@ int main(int argc, char** argv) {
                     scene.scene_cut, scene.mean_cost, hold_psnr);
         expect(scene.scene_cut > 0.5f, "hard scene transition must set scene_cut=1 on GPU");
         expect(hold_psnr > 50.0, "hard scene transition must cleanly hold prev frame without ghosting");
+    }
+
+    // Scenario 6: sRGB & BGRA window-target formats (EXTENDED_USAGE_BIT + sampled alt_view compatibility)
+    {
+        const struct FmtCase { VkFormat fmt; bool swap_rb; const char* name; } fmts[] = {
+            {VK_FORMAT_R8G8B8A8_SRGB, false, "R8G8B8A8_SRGB"},
+            {VK_FORMAT_B8G8R8A8_UNORM, true, "B8G8R8A8_UNORM"},
+        };
+        for (const auto& fc : fmts) {
+            const bool cfg_ok = eng.configure(W, H, 2, nx::lsfg::Quality::Balanced, fc.fmt, fc.swap_rb);
+            expect(cfg_ok, fc.name);
+            if (!cfg_ok) continue;
+            render_textured_scene(f0, W, H, 0.0f, 0.0f);
+            render_textured_scene(f1, W, H, 12.0f, -2.0f);
+            render_textured_scene(gt, W, H, 6.0f, -1.0f);
+            expect(run_pair(vk, eng, stg_in, stg_out, stg_scene, W, H, f0, f1, {0.5f}, outs, scene, wall_ms), fc.name);
+            const double psnr = compute_psnr(outs[0], gt, W, H, bx, by, W - bx, H - by);
+            const double lin = compute_psnr(linear_blend(f0, f1, 0.5f), gt, W, H, bx, by, W - bx, H - by);
+            std::printf("  [TEST] Format %-14s alt_view=%d, LSFG=%.2f dB vs Blend=%.2f dB\n",
+                        fc.name, int(eng.output(0).alt_view != VK_NULL_HANDLE), psnr, lin);
+            expect(psnr > lin + 8.0, "sRGB/BGRA format interpolation quality");
+            if (eng.caps().view_usage) {
+                expect(eng.output(0).alt_view != VK_NULL_HANDLE, "alt_view created with EXTENDED_USAGE_BIT");
+            }
+        }
     }
 
     // Benchmark sweep across resolutions & quality tiers

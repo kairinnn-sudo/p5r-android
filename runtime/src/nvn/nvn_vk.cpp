@@ -1201,6 +1201,7 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
     const bool use_lsfg = lsfg_enabled();
     if (use_lsfg && !g_lsfg_was_on) {
         g_lsfg_was_on = true;
+        if (async_gpu()) frame_wait_all();
         lsfg_resume();
     } else if (!use_lsfg && g_lsfg_was_on) {
         g_lsfg_was_on = false;
@@ -1232,48 +1233,50 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
         }
     }
 
-    // LSFG Frame Generation path: compute optical flow + intermediate frames in g_cb, then hand the
-    // generated + real batch to lsfg-pacer for evenly paced high-Hz presentation without stalling gpu_submit().
+    // LSFG Frame Generation path: verify engine + pacer readiness first; if anything fails, fall straight
+    // through into the standard non-LSFG present path so a black screen can never happen.
     if (use_lsfg && src) {
         if (lsfg_take_swapchain_remake() && !make_swapchain()) return;
-        lsfg_begin_frame();
-        if (!begin()) return;
-        gpu_probe_record(g_cb, ++probes);
-        if (src->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-            transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            VkClearColorValue v{{0.08f, 0.08f, 0.1f, 1.0f}};
-            VkImageSubresourceRange rr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            p_vkCmdClearColorImage(g_cb, src->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rr);
+        if (lsfg_prepare_frame(*src, crop)) {
+            lsfg_begin_frame();
+            if (!begin()) return;
+            gpu_probe_record(g_cb, ++probes);
+            if (src->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                VkClearColorValue v{{0.08f, 0.08f, 0.1f, 1.0f}};
+                VkImageSubresourceRange rr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                p_vkCmdClearColorImage(g_cb, src->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rr);
+            }
+            present_pass_tick_overlays(g_cb);
+            LsfgBatch batch{};
+            const bool lsfg_ok = lsfg_record_compute(g_cb, *src, crop, origin_ns, batch);
+            const bool shot = present_screenshot_record(g_cb, *src, crop);
+            presents++;
+            if (presents % (presents < 300 ? 60 : 300) == 0) draw_log_stats();
+            if (presents % 60 == 0) log_timing(60), gpu_profile_log(60);
+            if (presents % 300 == 0) zero_draws_log();
+            frame_sig_flush(presents);
+            const bool due = frame_dump_due(presents);
+            bool dump = due;
+            if (dump) transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            dump = dump && frame_dump_record(g_cb, *src);
+            if (async_gpu())
+                frame_submit(VK_NULL_HANDLE, VK_NULL_HANDLE, {}, dump || shot);
+            else
+                end_and_wait(VK_NULL_HANDLE, VK_NULL_HANDLE);
+            if (lsfg_ok) lsfg_publish_batch(batch);
+            replay::written_reset();
+            if (shot) present_screenshot_finish();
+            if (dump) frame_dump_write(*src, presents);
+            if (due) debug_dump_textures(presents);
+            debug_hud_dump(presents);
+            g_replay_frame.fetch_add(1, std::memory_order_relaxed);
+            trim_idle_images();
+            drs_step_frame();
+            plat::frame_presented();  // counts native rendered frames only (never generated frames)
+            g_replay_presents.fetch_add(1, std::memory_order_relaxed);
+            return;
         }
-        present_pass_tick_overlays(g_cb);
-        LsfgBatch batch{};
-        const bool lsfg_ok = lsfg_record_compute(g_cb, *src, crop, origin_ns, batch);
-        const bool shot = present_screenshot_record(g_cb, *src, crop);
-        presents++;
-        if (presents % (presents < 300 ? 60 : 300) == 0) draw_log_stats();
-        if (presents % 60 == 0) log_timing(60), gpu_profile_log(60);
-        if (presents % 300 == 0) zero_draws_log();
-        frame_sig_flush(presents);
-        const bool due = frame_dump_due(presents);
-        bool dump = due;
-        if (dump) transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        dump = dump && frame_dump_record(g_cb, *src);
-        if (async_gpu())
-            frame_submit(VK_NULL_HANDLE, VK_NULL_HANDLE, {}, dump || shot);
-        else
-            end_and_wait(VK_NULL_HANDLE, VK_NULL_HANDLE);
-        if (lsfg_ok) lsfg_publish_batch(batch);
-        replay::written_reset();
-        if (shot) present_screenshot_finish();
-        if (dump) frame_dump_write(*src, presents);
-        if (due) debug_dump_textures(presents);
-        debug_hud_dump(presents);
-        g_replay_frame.fetch_add(1, std::memory_order_relaxed);
-        trim_idle_images();
-        drs_step_frame();
-        plat::frame_presented();  // counts native rendered frames only (never generated frames)
-        g_replay_presents.fetch_add(1, std::memory_order_relaxed);
-        return;
     }
 
     uint32_t index = 0;

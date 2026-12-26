@@ -61,10 +61,12 @@ void lsfg_shutdown();
 bool lsfg_take_swapchain_remake();
 
 // Per-frame pipeline hooks in gpu_present() (called under gpu_lock()).
+// 0. lsfg_prepare_frame(): ensures engine, images, and pacer resources are ready before bypassing normal present.
 // 1. lsfg_begin_frame(): cancels any unsubmitted stale subframes from the previous native frame.
 // 2. lsfg_record_compute(): copies cropped src into LSFG input, runs multi-scale optical flow + synthesis,
 //    and transitions generated + real images to SHADER_READ_ONLY_OPTIMAL. Returns false if unsupported/disabled.
 // 3. lsfg_publish_batch(): after gpu_present submits the compute command buffer, hands the batch to lsfg-pacer.
+bool lsfg_prepare_frame(const GpuImage& src, const int32_t* crop);
 void lsfg_begin_frame();
 bool lsfg_record_compute(VkCommandBuffer cb, GpuImage& src, const int32_t* crop, uint64_t origin_ns, LsfgBatch& out);
 void lsfg_publish_batch(const LsfgBatch& batch);

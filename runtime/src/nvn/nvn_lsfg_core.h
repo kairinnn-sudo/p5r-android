@@ -32,7 +32,7 @@ struct Dispatch {
 #define NX_LSFG_DECL(n) PFN_vk##n n = nullptr;
     NX_LSFG_VK_FUNCS(NX_LSFG_DECL)
 #undef NX_LSFG_DECL
-    bool load(PFN_vkGetInstanceProcAddr gipa, VkInstance instance);
+    bool load(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, VkDevice device = VK_NULL_HANDLE);
 };
 
 enum class Quality : int { Performance = 0, Balanced = 1, Quality = 2 };
@@ -54,6 +54,7 @@ struct Caps {
     bool timestamps = false;
     float timestamp_period_ns = 1.0f;
     bool view_usage = false;  // VkImageViewUsageCreateInfo (Vulkan 1.1): sRGB / BGRA views of storage images
+    bool format_list = false; // Vulkan 1.2 core VkImageFormatListCreateInfo
     char device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = {};
 };
 
@@ -102,6 +103,7 @@ public:
     // The GPU time of the last frame whose timestamps came back (ms, smoothed), or -1 before any.
     double gpu_ms();
     uint64_t frames() const { return frames_; }
+    const char* last_error() const { return err_; }
 
 private:
     bool make_pipelines(VkPipelineCache cache);
@@ -120,6 +122,7 @@ private:
     VkPhysicalDeviceMemoryProperties mem_{};
     Caps caps_{};
     bool pipelines_ok_ = false;
+    char err_[128] = {};
 
     VkSampler sampler_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;

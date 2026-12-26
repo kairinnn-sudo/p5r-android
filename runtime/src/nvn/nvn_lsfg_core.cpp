@@ -3,6 +3,7 @@
 #include "nvn_lsfg_core.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace nx::lsfg {
@@ -35,12 +36,19 @@ const char* quality_name(Quality q) {
     }
 }
 
-bool Dispatch::load(PFN_vkGetInstanceProcAddr gipa, VkInstance instance) {
+bool Dispatch::load(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, VkDevice device) {
     if (!gipa || !instance) return false;
+    PFN_vkGetDeviceProcAddr gdpa = nullptr;
+    if (device) gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(instance, "vkGetDeviceProcAddr"));
     bool ok = true;
-#define NX_LSFG_LOAD(n)                                                                     \
-    n = reinterpret_cast<PFN_vk##n>(gipa(instance, "vk" #n));                               \
-    ok = ok && n != nullptr;
+#define NX_LSFG_LOAD(n)                                                                                   \
+    do {                                                                                                  \
+        PFN_vkVoidFunction fn = nullptr;                                                                  \
+        if (gdpa && device && std::strncmp(#n, "GetPhysicalDevice", 17) != 0) fn = gdpa(device, "vk" #n); \
+        if (!fn) fn = gipa(instance, "vk" #n);                                                            \
+        n = reinterpret_cast<PFN_vk##n>(fn);                                                              \
+        ok = ok && n != nullptr;                                                                          \
+    } while (0);
     NX_LSFG_VK_FUNCS(NX_LSFG_LOAD)
 #undef NX_LSFG_LOAD
     return ok;
@@ -61,6 +69,7 @@ uint32_t Engine::memory_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemory
 bool Engine::init(const Dispatch& vk, VkInstance, VkPhysicalDevice physical, VkDevice device, VkPipelineCache cache,
                   uint32_t timestamp_valid_bits) {
     if (pipelines_ok_) return true;
+    err_[0] = '\0';
     vk_ = vk;
     device_ = device;
     physical_ = physical;
@@ -80,7 +89,12 @@ bool Engine::init(const Dispatch& vk, VkInstance, VkPhysicalDevice physical, VkD
     caps_.timestamps = timestamp_valid_bits != 0 && props.limits.timestampPeriod > 0.0f;
     caps_.timestamp_period_ns = props.limits.timestampPeriod;
     caps_.view_usage = props.apiVersion >= VK_API_VERSION_1_1;
-    if (!caps_.storage_rgba8 || !caps_.storage_rgba16f || !caps_.linear_rgba16f) return false;
+    caps_.format_list = props.apiVersion >= VK_API_VERSION_1_2;
+    if (!caps_.storage_rgba8 || !caps_.storage_rgba16f || !caps_.linear_rgba16f) {
+        std::snprintf(err_, sizeof err_, "caps rgba8=%d rgba16f=%d lin16f=%d",
+                      int(caps_.storage_rgba8), int(caps_.storage_rgba16f), int(caps_.linear_rgba16f));
+        return false;
+    }
     pipelines_ok_ = make_pipelines(cache);
     if (!pipelines_ok_) destroy();
     return pipelines_ok_;
@@ -92,7 +106,10 @@ bool Engine::make_pipelines(VkPipelineCache cache) {
     si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     si.maxLod = 0.0f;
-    if (vk_.CreateSampler(device_, &si, nullptr, &sampler_) != VK_SUCCESS) return false;
+    if (VkResult r = vk_.CreateSampler(device_, &si, nullptr, &sampler_); r != VK_SUCCESS) {
+        std::snprintf(err_, sizeof err_, "CreateSampler=%d", int(r));
+        return false;
+    }
     VkDescriptorSetLayoutBinding b[6]{};
     for (uint32_t k = 0; k < 4; k++)
         b[k] = {k, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &sampler_};
@@ -100,28 +117,43 @@ bool Engine::make_pipelines(VkPipelineCache cache) {
     b[5] = {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     li.bindingCount = 6, li.pBindings = b;
-    if (vk_.CreateDescriptorSetLayout(device_, &li, nullptr, &set_layout_) != VK_SUCCESS) return false;
+    if (VkResult r = vk_.CreateDescriptorSetLayout(device_, &li, nullptr, &set_layout_); r != VK_SUCCESS) {
+        std::snprintf(err_, sizeof err_, "CreateDescriptorSetLayout=%d", int(r));
+        return false;
+    }
     VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push)};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1, pli.pSetLayouts = &set_layout_, pli.pushConstantRangeCount = 1;
     pli.pPushConstantRanges = &pc;
-    if (vk_.CreatePipelineLayout(device_, &pli, nullptr, &layout_) != VK_SUCCESS) return false;
-    auto build = [&](const uint32_t* code, size_t bytes, VkPipeline* out) {
+    if (VkResult r = vk_.CreatePipelineLayout(device_, &pli, nullptr, &layout_); r != VK_SUCCESS) {
+        std::snprintf(err_, sizeof err_, "CreatePipelineLayout=%d", int(r));
+        return false;
+    }
+    auto build = [&](const char* name, const uint32_t* code, size_t bytes, VkPipeline* out) {
         VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         mi.codeSize = bytes, mi.pCode = code;
         VkShaderModule m = VK_NULL_HANDLE;
-        if (vk_.CreateShaderModule(device_, &mi, nullptr, &m) != VK_SUCCESS) return false;
+        if (VkResult r = vk_.CreateShaderModule(device_, &mi, nullptr, &m); r != VK_SUCCESS) {
+            std::snprintf(err_, sizeof err_, "CreateShaderModule(%s)=%d", name, int(r));
+            return false;
+        }
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT, ci.stage.module = m, ci.stage.pName = "main";
         ci.layout = layout_;
         VkResult r = vk_.CreateComputePipelines(device_, cache, 1, &ci, nullptr, out);
+        if (r != VK_SUCCESS && cache != VK_NULL_HANDLE)
+            r = vk_.CreateComputePipelines(device_, VK_NULL_HANDLE, 1, &ci, nullptr, out);
         vk_.DestroyShaderModule(device_, m, nullptr);
+        if (r != VK_SUCCESS) std::snprintf(err_, sizeof err_, "CreateComputePipelines(%s)=%d", name, int(r));
         return r == VK_SUCCESS;
     };
-    if (!build(kLsfgLuma, sizeof kLsfgLuma, &luma_) || !build(kLsfgDown, sizeof kLsfgDown, &down_) ||
-        !build(kLsfgFlow, sizeof kLsfgFlow, &flow_) || !build(kLsfgFilter, sizeof kLsfgFilter, &filter_) ||
-        !build(kLsfgScene, sizeof kLsfgScene, &scene_) || !build(kLsfgSynth, sizeof kLsfgSynth, &synth_))
+    if (!build("luma", kLsfgLuma, sizeof kLsfgLuma, &luma_) ||
+        !build("down", kLsfgDown, sizeof kLsfgDown, &down_) ||
+        !build("flow", kLsfgFlow, sizeof kLsfgFlow, &flow_) ||
+        !build("filter", kLsfgFilter, sizeof kLsfgFilter, &filter_) ||
+        !build("scene", kLsfgScene, sizeof kLsfgScene, &scene_) ||
+        !build("synth", kLsfgSynth, sizeof kLsfgSynth, &synth_))
         return false;
     if (caps_.timestamps) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -133,14 +165,19 @@ bool Engine::make_pipelines(VkPipelineCache cache) {
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = 64;
     bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    if (vk_.CreateBuffer(device_, &bi, nullptr, &scene_buf_) != VK_SUCCESS) return false;
+    if (VkResult r = vk_.CreateBuffer(device_, &bi, nullptr, &scene_buf_); r != VK_SUCCESS) {
+        std::snprintf(err_, sizeof err_, "CreateBuffer(scene)=%d", int(r));
+        return false;
+    }
     VkMemoryRequirements req{};
     vk_.GetBufferMemoryRequirements(device_, scene_buf_, &req);
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (ai.memoryTypeIndex == UINT32_MAX || vk_.AllocateMemory(device_, &ai, nullptr, &scene_mem_) != VK_SUCCESS)
+    if (ai.memoryTypeIndex == UINT32_MAX || vk_.AllocateMemory(device_, &ai, nullptr, &scene_mem_) != VK_SUCCESS) {
+        std::snprintf(err_, sizeof err_, "AllocateMemory(scene) failed");
         return false;
+    }
     return vk_.BindBufferMemory(device_, scene_buf_, scene_mem_, 0) == VK_SUCCESS;
 }
 
@@ -165,14 +202,34 @@ void Engine::destroy() {
 
 bool Engine::make_image(Image& img, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage,
                         VkFormat alt_format) {
-    const bool alt = alt_format != VK_FORMAT_UNDEFINED && alt_format != fmt;
+    bool alt = caps_.view_usage && alt_format != VK_FORMAT_UNDEFINED && alt_format != fmt;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ci.flags = alt ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
+    // Vulkan 1.1 requires VK_IMAGE_CREATE_EXTENDED_USAGE_BIT whenever a STORAGE_BIT image has a sampled-only
+    // sRGB/BGRA view whose format does not support STORAGE_IMAGE_BIT (strictly enforced by ARM Mali drivers).
+    VkFormat fmt_list[2] = {fmt, alt_format};
+    VkImageFormatListCreateInfo flci{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+    flci.viewFormatCount = 2;
+    flci.pViewFormats = fmt_list;
+    if (alt) {
+        ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        if (caps_.format_list) ci.pNext = &flci;
+    }
     ci.imageType = VK_IMAGE_TYPE_2D, ci.format = fmt, ci.extent = {w, h, 1};
     ci.mipLevels = 1, ci.arrayLayers = 1, ci.samples = VK_SAMPLE_COUNT_1_BIT;
     ci.tiling = VK_IMAGE_TILING_OPTIMAL, ci.usage = usage, ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vk_.CreateImage(device_, &ci, nullptr, &img.image) != VK_SUCCESS) return false;
+    VkResult r = vk_.CreateImage(device_, &ci, nullptr, &img.image);
+    if (r != VK_SUCCESS && alt) {
+        // Fallback if driver rejects mutable/extended-usage flags on this format.
+        alt = false;
+        ci.flags = 0;
+        ci.pNext = nullptr;
+        r = vk_.CreateImage(device_, &ci, nullptr, &img.image);
+    }
+    if (r != VK_SUCCESS) {
+        std::snprintf(err_, sizeof err_, "CreateImage(%ux%u,fmt=%d)=%d", w, h, int(fmt), int(r));
+        return false;
+    }
     VkMemoryRequirements req{};
     vk_.GetImageMemoryRequirements(device_, img.image, &req);
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -180,17 +237,23 @@ bool Engine::make_image(Image& img, uint32_t w, uint32_t h, VkFormat fmt, VkImag
     ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
     if (ai.memoryTypeIndex == UINT32_MAX || vk_.AllocateMemory(device_, &ai, nullptr, &img.memory) != VK_SUCCESS ||
-        vk_.BindImageMemory(device_, img.image, img.memory, 0) != VK_SUCCESS)
+        vk_.BindImageMemory(device_, img.image, img.memory, 0) != VK_SUCCESS) {
+        std::snprintf(err_, sizeof err_, "Alloc/BindImage(%ux%u) failed", w, h);
         return false;
+    }
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = img.image, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = fmt;
     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vk_.CreateImageView(device_, &vi, nullptr, &img.view) != VK_SUCCESS) return false;
+    if (VkResult vr = vk_.CreateImageView(device_, &vi, nullptr, &img.view); vr != VK_SUCCESS) {
+        std::snprintf(err_, sizeof err_, "CreateImageView(fmt=%d)=%d", int(fmt), int(vr));
+        return false;
+    }
     if (alt) {  // sampled only: an sRGB or BGRA format has no storage support, the view must not claim it
         VkImageViewUsageCreateInfo uci{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
         uci.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
         vi.pNext = &uci, vi.format = alt_format;
-        if (vk_.CreateImageView(device_, &vi, nullptr, &img.alt_view) != VK_SUCCESS) return false;
+        // Never fail image creation if an optional alt_view is rejected by a driver; fall back cleanly to img.view.
+        if (vk_.CreateImageView(device_, &vi, nullptr, &img.alt_view) != VK_SUCCESS) img.alt_view = VK_NULL_HANDLE;
     }
     img.format = fmt, img.width = w, img.height = h, img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     img.bytes = req.size;
@@ -264,18 +327,23 @@ bool Engine::configure(uint32_t width, uint32_t height, uint32_t outputs, Qualit
 }
 
 bool Engine::make_sets() {
-    VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 128},
+    VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 256},
                                      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64},
-                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16}};
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = 64, dpi.poolSizeCount = 3, dpi.pPoolSizes = sizes;
-    if (vk_.CreateDescriptorPool(device_, &dpi, nullptr, &pool_) != VK_SUCCESS) return false;
+    if (VkResult r = vk_.CreateDescriptorPool(device_, &dpi, nullptr, &pool_); r != VK_SUCCESS) {
+        std::snprintf(err_, sizeof err_, "CreateDescriptorPool=%d", int(r));
+        return false;
+    }
     auto alloc = [&](VkDescriptorSet& s) {
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         ai.descriptorPool = pool_, ai.descriptorSetCount = 1, ai.pSetLayouts = &set_layout_;
-        return vk_.AllocateDescriptorSets(device_, &ai, &s) == VK_SUCCESS;
+        VkResult r = vk_.AllocateDescriptorSets(device_, &ai, &s);
+        if (r != VK_SUCCESS) std::snprintf(err_, sizeof err_, "AllocateDescriptorSets=%d", int(r));
+        return r == VK_SUCCESS;
     };
-    // Up to 4 sampled images + 1 storage image + 1 buffer per set.
+    // Write every binding (0..5) on every set so mobile drivers (Mali) never encounter unwritten descriptors.
     struct W {
         VkDescriptorSet set;
         const Image* sampled[4];
@@ -286,29 +354,24 @@ bool Engine::make_sets() {
         VkDescriptorImageInfo ii[5]{};
         VkDescriptorBufferInfo bi{scene_buf_, 0, VK_WHOLE_SIZE};
         VkWriteDescriptorSet ws[6]{};
-        uint32_t n = 0;
+        const Image* fallback_sampled = w.sampled[0] ? w.sampled[0] : &in_[0];
         for (uint32_t k = 0; k < 4; k++) {
-            if (!w.sampled[k]) continue;
-            ii[k] = {sampler_, w.sampled[k]->view, VK_IMAGE_LAYOUT_GENERAL};
-            ws[n] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            ws[n].dstSet = w.set, ws[n].dstBinding = k, ws[n].descriptorCount = 1;
-            ws[n].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ws[n].pImageInfo = &ii[k];
-            n++;
+            const Image* src = w.sampled[k] ? w.sampled[k] : fallback_sampled;
+            ii[k] = {sampler_, src->view, VK_IMAGE_LAYOUT_GENERAL};
+            ws[k] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            ws[k].dstSet = w.set, ws[k].dstBinding = k, ws[k].descriptorCount = 1;
+            ws[k].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ws[k].pImageInfo = &ii[k];
         }
-        if (w.storage) {
-            ii[4] = {VK_NULL_HANDLE, w.storage->view, VK_IMAGE_LAYOUT_GENERAL};
-            ws[n] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            ws[n].dstSet = w.set, ws[n].dstBinding = 4, ws[n].descriptorCount = 1;
-            ws[n].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, ws[n].pImageInfo = &ii[4];
-            n++;
-        }
-        if (w.scene) {
-            ws[n] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            ws[n].dstSet = w.set, ws[n].dstBinding = 5, ws[n].descriptorCount = 1;
-            ws[n].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ws[n].pBufferInfo = &bi;
-            n++;
-        }
-        vk_.UpdateDescriptorSets(device_, n, ws, 0, nullptr);
+        const Image* sto = w.storage ? w.storage : &flow_f_;
+        ii[4] = {VK_NULL_HANDLE, sto->view, VK_IMAGE_LAYOUT_GENERAL};
+        ws[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        ws[4].dstSet = w.set, ws[4].dstBinding = 4, ws[4].descriptorCount = 1;
+        ws[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, ws[4].pImageInfo = &ii[4];
+
+        ws[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        ws[5].dstSet = w.set, ws[5].dstBinding = 5, ws[5].descriptorCount = 1;
+        ws[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ws[5].pBufferInfo = &bi;
+        vk_.UpdateDescriptorSets(device_, 6, ws, 0, nullptr);
     };
     for (uint32_t p = 0; p < 2; p++) {
         const uint32_t q = p ^ 1;  // the previous frame's parity
