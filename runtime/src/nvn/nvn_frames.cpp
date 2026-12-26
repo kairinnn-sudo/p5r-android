@@ -519,7 +519,11 @@ bool submit_part(VkCommandBuffer cb, VkFence fence, VkSemaphore wait, VkSemaphor
         si.pSignalSemaphores = &signal;
     }
     p_vkResetFences(vk_device(), 1, &fence);
-    VkResult r = p_vkQueueSubmit(vk_queue(), 1, &si, fence);
+    VkResult r = VK_SUCCESS;
+    {
+        std::lock_guard<std::mutex> qlk(vk_queue_lock());
+        r = p_vkQueueSubmit(vk_queue(), 1, &si, fence);
+    }
     g_times.encode_ns += plat::monotonic_ns() - t0;
     if (r == VK_ERROR_DEVICE_LOST) gpu_hung("vkQueueSubmit");
     if (r != VK_SUCCESS) log("nvn/vk: vkQueueSubmit failed (%d)", int(r));

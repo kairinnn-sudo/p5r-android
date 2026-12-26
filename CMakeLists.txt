@@ -59,6 +59,17 @@ if(NX_TESTS AND NOT ANDROID)
     if(EXISTS "${CMAKE_SOURCE_DIR}/private/wonder/spirv")  # the game's own shaders: never in the repository
         add_test(NAME shader_cache COMMAND shader_cache_test "${CMAKE_SOURCE_DIR}/private/wonder")
     endif()
+    if(UNIX AND NOT APPLE)
+        if(DEFINED ENV{VULKAN_SDK})
+            set(NX_TEST_VK_INC "$ENV{VULKAN_SDK}/Include" "$ENV{VULKAN_SDK}/include")
+        else()
+            set(NX_TEST_VK_INC "/usr/include")
+        endif()
+        add_executable(lsfg_vulkan_test tests/lsfg_vulkan_test.cpp runtime/src/nvn/nvn_lsfg_core.cpp)
+        target_include_directories(lsfg_vulkan_test PRIVATE runtime/src/nvn ${NX_TEST_VK_INC})
+        target_link_libraries(lsfg_vulkan_test PRIVATE dl)
+        add_test(NAME lsfg_vulkan COMMAND lsfg_vulkan_test)
+    endif()
     if(WIN32)
         add_executable(memguard_test tests/memguard_test.cpp)
         target_link_libraries(memguard_test PRIVATE psapi)
@@ -182,6 +193,8 @@ set(NX_RUNTIME_SOURCES
     runtime/src/nvn/nvn_spirv_clip.cpp
     runtime/src/nvn/nvn_ultrawide.cpp
     runtime/src/nvn/nvn_present.cpp
+    runtime/src/nvn/nvn_lsfg_core.cpp
+    runtime/src/nvn/nvn_lsfg.cpp
     runtime/src/nvn/nvn_bc.cpp
     runtime/src/nvn/nvn_bc_gpu.cpp
     runtime/src/nvn/nvn_draw.cpp

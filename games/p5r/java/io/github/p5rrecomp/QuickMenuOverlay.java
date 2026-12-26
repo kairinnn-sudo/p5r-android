@@ -796,6 +796,81 @@ public final class QuickMenuOverlay {
                     }
                 });
 
+        // ---- FRAME GENERATION (LSFG) ----
+        addSectionHeader(list, t("GENERACIÓN DE FOTOGRAMAS", "FRAME GENERATION"));
+
+        String lsfgModeVal = "0";
+        if ("1".equals(config.get("NX_LSFG"))) {
+            String m = config.get("NX_LSFG_MULT");
+            lsfgModeVal = ("3".equals(m) || "4".equals(m)) ? m : "2";
+        }
+        addOptionRow(list, "LSFG Mode", "Modo LSFG",
+                new String[] {"0", "2", "3", "4"},
+                new String[] {"OFF", "2X", "3X", "4X"},
+                new String[] {"NO", "2X", "3X", "4X"},
+                indexOf(new String[] {"0", "2", "3", "4"}, lsfgModeVal, 0),
+                true, new OnPick() {
+                    @Override
+                    public void onPick(int idx, String val) {
+                        Map<String, String> m = new LinkedHashMap<>();
+                        if ("0".equals(val)) {
+                            m.put("NX_LSFG", "0");
+                        } else {
+                            m.put("NX_LSFG", "1");
+                            m.put("NX_LSFG_MULT", val);
+                        }
+                        applyMap(m);
+                    }
+                });
+
+        addOptionRow(list, "FG Quality", "Calidad FG",
+                new String[] {"perf", "balanced", "quality"},
+                new String[] {"PERF", "BAL", "QUAL"},
+                new String[] {"REND", "EQUIL", "ALTA"},
+                indexOf(new String[] {"perf", "balanced", "quality"}, config.get("NX_LSFG_QUALITY"), 1),
+                true, new OnPick() {
+                    @Override
+                    public void onPick(int idx, String val) {
+                        applySingle("NX_LSFG_QUALITY", val);
+                    }
+                });
+
+        addOptionRow(list, "FG Target FPS", "FPS objetivo FG",
+                new String[] {"0", "60", "90", "120"},
+                new String[] {"AUTO", "60", "90", "120"},
+                new String[] {"AUTO", "60", "90", "120"},
+                indexOf(new String[] {"0", "60", "90", "120"}, config.get("NX_LSFG_TARGET_FPS"), 0),
+                true, new OnPick() {
+                    @Override
+                    public void onPick(int idx, String val) {
+                        applySingle("NX_LSFG_TARGET_FPS", val);
+                    }
+                });
+
+        addOptionRow(list, "Adaptive FG", "FG Adaptativo",
+                new String[] {"0", "1"},
+                new String[] {"OFF", "ON"},
+                new String[] {"NO", "SÍ"},
+                "0".equals(config.get("NX_LSFG_ADAPTIVE")) ? 0 : 1,
+                true, new OnPick() {
+                    @Override
+                    public void onPick(int idx, String val) {
+                        applySingle("NX_LSFG_ADAPTIVE", val);
+                    }
+                });
+
+        addOptionRow(list, "FrameGen Stats", "Estadísticas FG",
+                new String[] {"0", "1"},
+                new String[] {"OFF", "ON"},
+                new String[] {"NO", "SÍ"},
+                "1".equals(config.get("NX_LSFG_STATS")) ? 1 : 0,
+                true, new OnPick() {
+                    @Override
+                    public void onPick(int idx, String val) {
+                        applySingle("NX_LSFG_STATS", val);
+                    }
+                });
+
         String sharpMode = config.get("SHARPEN_MODE");
         if (sharpMode == null) {
             if ("1".equals(config.get("NX_SGSR"))) sharpMode = "sgsr";

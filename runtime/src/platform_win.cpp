@@ -75,6 +75,9 @@ void pin_current_thread_to_little_cores(const char*) {}
 void reset_current_thread_affinity(const char*) {}
 void set_thread_priority(int) {}
 float default_render_scale() { return 1.0f; }
+float display_refresh_hz() { return 60.0f; }
+float display_max_refresh_hz() { return 120.0f; }
+void update_window_frame_rate() {}
 void release_window(void*) {}
 uint64_t window_generation() { return 1; }
 void audio_pause(bool) {}

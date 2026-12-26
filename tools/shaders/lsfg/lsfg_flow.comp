@@ -1,0 +1,133 @@
+#version 450
+// LSFG stage 3: symmetric block-matching optical flow at one pyramid level, coarse to fine.
+//
+// The motion v of the patch around x is searched symmetrically: the previous frame is read at x - v/2 and the current
+// one at x + v/2, so the field lives on the grid of the (virtual) middle frame, which is where interpolated frames are
+// made. The patch cost is a zero-mean SAD (robust to the brightness changes of P5R's flashes and fades) blended with
+// the plain mean difference, plus a small penalty for moving away from the predicted vector (smooth fields in the
+// flat, cel-shaded areas where any vector matches).
+//
+// pc.mode 1: the coarsest level, an exhaustive search over [-p0, p0]^2.
+// pc.mode 0: a finer level: candidates from the coarser field (2x its vector at x and at its four neighbours, the
+//            neighbours keep motion edges that the bilinear upsampling blurs), zero motion, then descent steps of one
+//            texel (quality: 1 / 2 / 3 steps) and a parabolic sub-texel fit.
+// Out (RGBA16F): (vx, vy) in texels of this level, the best cost, the zero-motion cost (static HUD detection).
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "lsfg_common.glsl"
+
+layout(set = 0, binding = 0) uniform sampler2D prev_lvl;
+layout(set = 0, binding = 1) uniform sampler2D curr_lvl;
+layout(set = 0, binding = 2) uniform sampler2D coarse_flow;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D dst;
+
+const int kMaxTaps = 13;
+const ivec2 kTaps[13] = ivec2[](ivec2(0, 0), ivec2(-1, -1), ivec2(0, -1), ivec2(1, -1), ivec2(-1, 0), ivec2(1, 0),
+                                ivec2(-1, 1), ivec2(0, 1), ivec2(1, 1), ivec2(-2, 0), ivec2(2, 0), ivec2(0, -2),
+                                ivec2(0, 2));
+
+vec2 g_centre;  // x + 0.5, in texels
+int g_taps;
+
+float cost_of(vec2 v) {
+    float a[kMaxTaps], b[kMaxTaps];
+    float ma = 0.0, mb = 0.0, outside = 0.0;
+    vec2 size = vec2(pc.out_size);
+    vec2 pa = g_centre - 0.5 * v, pb = g_centre + 0.5 * v;
+    // Reads leaving the image are clamped to its edge: they match anything poorly or too well, so they cost extra.
+    if (any(lessThan(pa, vec2(0.0))) || any(greaterThan(pa, size)) || any(lessThan(pb, vec2(0.0))) ||
+        any(greaterThan(pb, size)))
+        outside = 0.04;
+    for (int k = 0; k < g_taps; k++) {
+        vec2 d = vec2(kTaps[k]);
+        a[k] = textureLod(prev_lvl, (pa + d) * pc.inv_out, 0.0).r;
+        b[k] = textureLod(curr_lvl, (pb + d) * pc.inv_out, 0.0).r;
+        ma += a[k], mb += b[k];
+    }
+    float inv = 1.0 / float(g_taps);
+    ma *= inv, mb *= inv;
+    float zsad = 0.0;
+    for (int k = 0; k < g_taps; k++) zsad += abs((a[k] - ma) - (b[k] - mb));
+    return zsad * inv * 0.75 + abs(ma - mb) * 0.25 + outside;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.out_size.x || p.y >= pc.out_size.y) return;
+    g_centre = vec2(p) + 0.5;
+    g_taps = pc.quality >= 2 ? 13 : 9;
+    const float lambda = pc.p1;  // motion penalty per texel away from the prediction
+
+    float zero_cost = cost_of(vec2(0.0));
+    vec2 best = vec2(0.0);
+    float best_cost = zero_cost;
+    vec2 pred = vec2(0.0);
+
+    if (pc.mode == 1) {
+        int r = int(pc.p0);
+        for (int y = -r; y <= r; y++)
+            for (int x = -r; x <= r; x++) {
+                if (x == 0 && y == 0) continue;
+                vec2 v = vec2(x, y);
+                float c = cost_of(v) + lambda * 0.25 * length(v);
+                if (c < best_cost) best_cost = c, best = v;
+            }
+    } else {
+        vec2 uv = g_centre * pc.inv_out;
+        vec2 ct = 1.0 / vec2(textureSize(coarse_flow, 0));
+        pred = 2.0 * textureLod(coarse_flow, uv, 0.0).xy;
+        vec2 cand[9];
+        int n = 5;
+        cand[0] = pred;
+        cand[1] = 2.0 * textureLod(coarse_flow, uv + vec2(-ct.x, 0.0), 0.0).xy;
+        cand[2] = 2.0 * textureLod(coarse_flow, uv + vec2(ct.x, 0.0), 0.0).xy;
+        cand[3] = 2.0 * textureLod(coarse_flow, uv + vec2(0.0, -ct.y), 0.0).xy;
+        cand[4] = 2.0 * textureLod(coarse_flow, uv + vec2(0.0, ct.y), 0.0).xy;
+        if (pc.quality >= 1) {
+            cand[5] = 2.0 * textureLod(coarse_flow, uv + vec2(-ct.x, -ct.y), 0.0).xy;
+            cand[6] = 2.0 * textureLod(coarse_flow, uv + vec2(ct.x, -ct.y), 0.0).xy;
+            cand[7] = 2.0 * textureLod(coarse_flow, uv + vec2(-ct.x, ct.y), 0.0).xy;
+            cand[8] = 2.0 * textureLod(coarse_flow, uv + vec2(ct.x, ct.y), 0.0).xy;
+            n = 9;
+        }
+        best_cost = zero_cost + lambda * length(pred);
+        for (int k = 0; k < n; k++) {
+            float c = cost_of(cand[k]) + lambda * length(cand[k] - pred);
+            if (c < best_cost) best_cost = c, best = cand[k];
+        }
+        // Descent: one-texel steps (8-neighbourhood) while the cost falls.
+        int steps = pc.quality + 2;
+        for (int s = 0; s < steps; s++) {
+            vec2 centre = best;
+            bool moved = false;
+            for (int y = -1; y <= 1; y++)
+                for (int x = -1; x <= 1; x++) {
+                    if (x == 0 && y == 0) continue;
+                    vec2 v = centre + vec2(x, y);
+                    float c = cost_of(v) + lambda * length(v - pred);
+                    if (c < best_cost) best_cost = c, best = v, moved = true;
+                }
+            if (!moved) break;
+        }
+    }
+
+    // Half-texel refinement followed by a parabolic sub-texel fit (pure costs, no penalty).
+    // Especially valuable in Performance mode (1/4 flow grid) and non-midpoint 3x/4x alphas.
+    float c0 = cost_of(best);
+    {
+        vec2 centre = best;
+        const vec2 hoffs[4] = vec2[](vec2(-0.5, 0.0), vec2(0.5, 0.0), vec2(0.0, -0.5), vec2(0.0, 0.5));
+        for (int k = 0; k < 4; k++) {
+            vec2 v = centre + hoffs[k];
+            float c = cost_of(v);
+            if (c < c0) c0 = c, best = v;
+        }
+    }
+    float cxm = cost_of(best + vec2(-0.5, 0.0)), cxp = cost_of(best + vec2(0.5, 0.0));
+    float cym = cost_of(best + vec2(0.0, -0.5)), cyp = cost_of(best + vec2(0.0, 0.5));
+    float dx = cxm - 2.0 * c0 + cxp, dy = cym - 2.0 * c0 + cyp;
+    vec2 sub = vec2(dx > 1e-5 ? clamp(0.25 * (cxm - cxp) / dx, -0.25, 0.25) : 0.0,
+                    dy > 1e-5 ? clamp(0.25 * (cym - cyp) / dy, -0.25, 0.25) : 0.0);
+    best += sub;
+    imageStore(dst, p, vec4(best, c0, zero_cost));
+}

@@ -809,6 +809,49 @@ public class Launcher extends Activity {
                 new String[] {"auto", "1", "0"},
                 new String[] {"AUTO", "SÍ", "NO"},
                 new String[] {"AUTO", "ON", "OFF"}, 0, false));
+        // FRAME GENERATION (LSFG-style GPU optical flow interpolation, disabled by default)
+        options.add(new Option(TAB_PERFORMANCE, "NX_LSFG",
+                "Generación de fotogramas", "Frame Generation",
+                "Interpolacion GPU Vulkan estilo LSFG (desactivado por defecto; no afecta los FPS nativos del juego)",
+                "LSFG-style Vulkan GPU compute frame interpolation (disabled by default; keeps native game logic untouched)",
+                new String[] {"0", "1"},
+                new String[] {"NO", "SÍ"},
+                new String[] {"OFF", "ON"}, 0, false));
+        options.add(new Option(TAB_PERFORMANCE, "NX_LSFG_MULT",
+                "Modo LSFG", "Mode",
+                "2X genera 1 fotograma intermedio, 3X genera 2 y 4X genera 3 (3X/4X requieren pantalla de 90/120 Hz)",
+                "2X generates 1 intermediate frame, 3X generates 2, 4X generates 3 (3X/4X benefit from 90/120 Hz displays)",
+                new String[] {"2", "3", "4"},
+                new String[] {"LSFG 2X", "LSFG 3X", "LSFG 4X"},
+                new String[] {"LSFG 2X", "LSFG 3X", "LSFG 4X"}, 0, false));
+        options.add(new Option(TAB_PERFORMANCE, "NX_LSFG_QUALITY",
+                "Calidad de flujo óptico", "Quality",
+                "Rendimiento usa menor GPU y bateria; Equilibrado es ideal en movil; Calidad mejora bordes y detalle fino",
+                "Performance minimizes GPU/thermal load; Balanced is ideal for mobile; Quality sharpens motion edges",
+                new String[] {"perf", "balanced", "quality"},
+                new String[] {"REND.", "EQUIL.", "CALIDAD"},
+                new String[] {"PERF", "BALANCED", "QUALITY"}, 1, false));
+        options.add(new Option(TAB_PERFORMANCE, "NX_LSFG_TARGET_FPS",
+                "FPS objetivo", "Target FPS",
+                "Limita la salida al objetivo o se ajusta automaticamente a la tasa de refresco de tu pantalla",
+                "Caps output FPS target or automatically matches your display refresh rate and multiplier",
+                new String[] {"0", "60", "90", "120"},
+                new String[] {"AUTO", "60 FPS", "90 FPS", "120 FPS"},
+                new String[] {"AUTO", "60 FPS", "90 FPS", "120 FPS"}, 0, false));
+        options.add(new Option(TAB_PERFORMANCE, "NX_LSFG_ADAPTIVE",
+                "Generación adaptativa", "Adaptive Frame Generation",
+                "Ajusta el multiplicador automaticamente segun los Hz de pantalla y reduce carga si la GPU se satura",
+                "Adapts multiplier to display refresh rate and automatically steps down if GPU headroom is exceeded",
+                new String[] {"0", "1"},
+                new String[] {"NO", "SÍ"},
+                new String[] {"OFF", "ON"}, 1, false));
+        options.add(new Option(TAB_PERFORMANCE, "NX_LSFG_STATS",
+                "Estadísticas FrameGen", "Show FrameGen Statistics",
+                "Muestra FPS originales, FPS generados, FPS de salida, ratio, tiempo GPU y latencia estimada",
+                "Displays Original FPS, Generated FPS, Output FPS, FG Ratio, GPU compute time, and estimated latency",
+                new String[] {"0", "1"},
+                new String[] {"NO", "SÍ"},
+                new String[] {"OFF", "ON"}, 0, false));
         options.add(new Option(TAB_PERFORMANCE, "GRAPHICS",
                 "Calidad de texturas", "Texture Quality",
                 "Nivel de detalle de superficies, pisos y paredes (Nitido se ve mas claro)",
@@ -1255,7 +1298,7 @@ public class Launcher extends Activity {
         specRes = addSpecBadge(specBar, "RES", "540P", true, TAB_DISPLAY, 0);
         specView = addSpecBadge(specBar, "VIEW", "16:9", false, TAB_DISPLAY, 2);
         specFps = addSpecBadge(specBar, "FPS", "30", false, TAB_PERFORMANCE, 0);
-        specGfx = addSpecBadge(specBar, "GFX", "LOW", false, TAB_PERFORMANCE, 1);
+        specGfx = addSpecBadge(specBar, "GFX", "LOW", false, TAB_PERFORMANCE, 2);
         specExtra = addSpecBadge(specBar, "ENH", "OFF", false, TAB_DISPLAY, 1);
         addSpecBadge(specBar, "LOGS", "EXPORT", false, TAB_FILES, 2);
         panel.addView(specBar, new LinearLayout.LayoutParams(
@@ -1394,7 +1437,7 @@ public class Launcher extends Activity {
 
         String[] subLabels = (tab == TAB_DISPLAY)
                 ? new String[] {t("ESCALADO", "SCALING"), t("MEJORA", "ENHANCE"), t("ENCUADRE", "FRAMING")}
-                : new String[] {t("MOTOR", "ENGINE"), t("CALIDAD", "QUALITY"), t("OVERLAY", "OVERLAY")};
+                : new String[] {t("MOTOR", "ENGINE"), t("FRAMEGEN", "FRAMEGEN"), t("CALIDAD", "QUALITY"), t("OVERLAY", "OVERLAY")};
         addHeaderWithSubTabs(col, tab, title, subLabels);
 
         ScrollView scroll = new ScrollView(this);
@@ -1429,8 +1472,9 @@ public class Launcher extends Activity {
                 else if ("NX_ULTRAWIDE".equals(o.key)) curSub = 2;
             } else if (tab == TAB_PERFORMANCE) {
                 if ("NX_FPS_CAP".equals(o.key)) curSub = 0;
-                else if ("GRAPHICS".equals(o.key)) curSub = 1;
-                else if ("NX_FPS_MODE".equals(o.key)) curSub = 2;
+                else if ("NX_LSFG".equals(o.key)) curSub = 1;
+                else if ("GRAPHICS".equals(o.key)) curSub = 2;
+                else if ("NX_FPS_MODE".equals(o.key)) curSub = 3;
                 // Sub-options tucked cleanly into the Overlay Appearance / Popup Style & Sound modals
                 if ("NX_FPS_POS".equals(o.key) || "NX_FPS_SIZE".equals(o.key) || "NX_FPS_BG".equals(o.key)
                         || "NX_ACH_TOAST_SIZE".equals(o.key) || "NX_ACH_TOAST_POS".equals(o.key)
@@ -2990,6 +3034,11 @@ public class Launcher extends Activity {
         boolean sharpenOn = sharpModeOpt != null && !"off".equals(sharpModeOpt.values[sharpModeOpt.pick]);
         Option fpsModeOpt = findOption("NX_FPS_MODE");
         boolean fpsOverlayOn = fpsModeOpt != null && !"off".equals(fpsModeOpt.values[fpsModeOpt.pick]);
+        Option lsfgOpt = findOption("NX_LSFG");
+        boolean lsfgOn = lsfgOpt != null && "1".equals(lsfgOpt.values[lsfgOpt.pick]);
+        Option lsfgMultOpt = findOption("NX_LSFG_MULT");
+        Option lsfgStatsOpt = findOption("NX_LSFG_STATS");
+        boolean fgStatsOn = lsfgStatsOpt != null && "1".equals(lsfgStatsOpt.values[lsfgStatsOpt.pick]);
         Option achToastOpt = findOption("NX_ACHIEVEMENT_TOAST");
         boolean achToastOn = achToastOpt == null || "1".equals(achToastOpt.values[achToastOpt.pick]);
         Option achSfxOpt = findOption("NX_ACH_TOAST_SFX");
@@ -3014,9 +3063,13 @@ public class Launcher extends Activity {
             if ("NX_DRS".equals(o.key)) enabled = res720;
             else if ("NX_MALI_LOW_SHADOWS".equals(o.key)) enabled = shadowsOn;
             else if ("SHARPEN_STRENGTH".equals(o.key)) enabled = sharpenOn;
+            else if ("NX_LSFG_MULT".equals(o.key)
+                    || "NX_LSFG_QUALITY".equals(o.key)
+                    || "NX_LSFG_TARGET_FPS".equals(o.key)
+                    || "NX_LSFG_ADAPTIVE".equals(o.key)) enabled = lsfgOn;
             else if ("NX_FPS_POS".equals(o.key)
                     || "NX_FPS_SIZE".equals(o.key)
-                    || "NX_FPS_BG".equals(o.key)) enabled = fpsOverlayOn;
+                    || "NX_FPS_BG".equals(o.key)) enabled = fpsOverlayOn || fgStatsOn;
             else if ("NX_ACH_TOAST_SIZE".equals(o.key)
                     || "NX_ACH_TOAST_POS".equals(o.key)
                     || "NX_ACH_TOAST_SFX".equals(o.key)) enabled = achToastOn;
@@ -3052,7 +3105,7 @@ public class Launcher extends Activity {
             fpsStyleSub.setText(summary);
         }
         if (fpsStyleRow != null) {
-            float a = fpsOverlayOn ? 1.0f : 0.36f;
+            float a = (fpsOverlayOn || fgStatsOn) ? 1.0f : 0.36f;
             fpsStyleRow.setTag(a);
             fpsStyleRow.setAlpha(a);
         }
@@ -3122,7 +3175,12 @@ public class Launcher extends Activity {
             specView.setValue(viewVal, uwOn);
         }
         if (specFps != null && fpsOpt != null) {
-            specFps.setValue(fpsOpt.values[fpsOpt.pick], false);
+            String baseFps = fpsOpt.values[fpsOpt.pick];
+            if (lsfgOn && lsfgMultOpt != null) {
+                specFps.setValue(baseFps + "x" + lsfgMultOpt.values[lsfgMultOpt.pick], true);
+            } else {
+                specFps.setValue(baseFps, false);
+            }
         }
         if (specGfx != null && gfxOpt != null) {
             specGfx.setValue(gfxOpt.values[gfxOpt.pick].toUpperCase(Locale.ROOT), false);

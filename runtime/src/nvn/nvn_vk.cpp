@@ -20,6 +20,7 @@
 #include <tuple>
 #include <vector>
 
+#include "nvn_lsfg.h"
 #include "nvn_vk.h"
 #include "platform.h"
 
@@ -33,12 +34,14 @@ using namespace nx::vk;
 namespace {
 
 std::recursive_mutex g_gpu;  // the whole GPU side: one submitting thread at a time
+std::mutex g_queue_mtx;      // serializes VkQueue submission/present between replay thread and lsfg-pacer
 bool g_ready = false, g_failed = false;
 VkInstance g_instance = VK_NULL_HANDLE;
 VkPhysicalDevice g_physical = VK_NULL_HANDLE;
 VkDevice g_device = VK_NULL_HANDLE;
 VkQueue g_queue = VK_NULL_HANDLE;
 uint32_t g_family = 0;
+uint32_t g_queue_ts_bits = 0;
 VkPhysicalDeviceMemoryProperties g_memory{};
 VkCommandPool g_pool = VK_NULL_HANDLE;
 VkCommandBuffer g_cb = VK_NULL_HANDLE;
@@ -219,6 +222,7 @@ bool init() {
         log("nvn/vk: no graphics + present queue");
         return false;
     }
+    g_queue_ts_bits = families[g_family].timestampValidBits;
 
     p_vkEnumerateDeviceExtensionProperties(g_physical, nullptr, &n, nullptr);
     std::vector<VkExtensionProperties> dext(n);
@@ -717,9 +721,13 @@ bool make_surface() {
 }
 
 bool make_swapchain() {
+    lsfg_flush_and_pause();
     if (g_swapchain) {
         if (async_gpu()) frame_wait_all();
-        p_vkDeviceWaitIdle(g_device);
+        {
+            std::lock_guard<std::mutex> qlk(g_queue_mtx);
+            p_vkDeviceWaitIdle(g_device);
+        }
         present_pass_release();
         p_vkDestroySwapchainKHR(g_device, g_swapchain, nullptr);
         g_swapchain = VK_NULL_HANDLE;
@@ -735,7 +743,7 @@ bool make_swapchain() {
     if (!extent.width || !extent.height) return false;  // minimized
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     ci.surface = g_surface;
-    ci.minImageCount = std::max(caps.minImageCount, 3u);
+    ci.minImageCount = std::max(caps.minImageCount, lsfg_enabled() ? 4u : 3u);
     if (caps.maxImageCount) ci.minImageCount = std::min(ci.minImageCount, caps.maxImageCount);
     ci.imageFormat = g_sc_format;
     ci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
@@ -804,6 +812,7 @@ bool make_swapchain() {
     }
     log("nvn/vk: swapchain %ux%u, %u images, transform %u, %s", extent.width, extent.height, n,
         unsigned(ci.preTransform), drawn ? "drawn by the present pass" : "blitted");
+    lsfg_resume();
     return true;
 }
 
@@ -811,9 +820,17 @@ bool make_swapchain() {
 
 std::recursive_mutex& gpu_lock() { return g_gpu; }
 VkDevice vk_device() { return g_device; }
+VkInstance vk_instance() { return g_instance; }
+void* vk_gipa() { return g_gipa; }
 VkPhysicalDevice vk_physical() { return g_physical; }
 VkQueue vk_queue() { return g_queue; }
 uint32_t vk_queue_family() { return g_family; }
+uint32_t vk_queue_timestamp_bits() { return g_queue_ts_bits; }
+std::mutex& vk_queue_lock() { return g_queue_mtx; }
+VkSwapchainKHR vk_swapchain() { return g_swapchain; }
+const std::vector<VkImage>& vk_swapchain_images() { return g_sc_images; }
+VkExtent2D vk_swapchain_extent() { return g_sc_extent; }
+VkFormat vk_swapchain_format() { return g_sc_format; }
 bool vk_depth_clip_control() { return g_depth_clip_control; }
 bool vk_indirect_count() { return g_indirect_count; }
 bool vk_list_restart() { return g_list_restart; }
@@ -996,7 +1013,12 @@ void end_and_wait(VkSemaphore wait, VkSemaphore signal) {
         si.pSignalSemaphores = &signal;
     }
     p_vkResetFences(g_device, 1, &g_fence);
-    bool queued = check(p_vkQueueSubmit(g_queue, 1, &si, g_fence), "vkQueueSubmit");
+    VkResult sr = VK_SUCCESS;
+    {
+        std::lock_guard<std::mutex> qlk(g_queue_mtx);
+        sr = p_vkQueueSubmit(g_queue, 1, &si, g_fence);
+    }
+    bool queued = check(sr, "vkQueueSubmit");
     uint64_t t1 = plat::monotonic_ns();
     // 2 s at most: a frame's work takes milliseconds; longer is a shader that does not end.
     if (queued) {
@@ -1154,12 +1176,19 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
     if (!init()) return;
     if (!async_gpu() || pipelined()) free_retired_images(async_gpu() ? frame_completed() : UINT64_MAX);
     if (plat::headless()) return present_headless(texture);
-    if (plat::window_minimized()) return;
+    if (plat::window_minimized()) {
+        lsfg_flush_and_pause();
+        return;
+    }
     if (!g_surface) {
         if (!make_surface()) return;
     } else if (plat::window_generation() != g_window_gen) {  // Android: a new window after home or the lock screen
+        lsfg_flush_and_pause();
         if (async_gpu()) frame_wait_all();
-        p_vkDeviceWaitIdle(g_device);
+        {
+            std::lock_guard<std::mutex> qlk(g_queue_mtx);
+            p_vkDeviceWaitIdle(g_device);
+        }
         present_pass_release();
         if (g_swapchain) p_vkDestroySwapchainKHR(g_device, g_swapchain, nullptr);
         g_swapchain = VK_NULL_HANDLE;
@@ -1167,16 +1196,19 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
         if (!make_surface()) return;
     }
     if (!g_swapchain && !make_swapchain()) return;
-    uint32_t index = 0;
-    VkSemaphore acquired = async_gpu() ? frame_acquire_semaphore() : g_acquired;
-    VkResult r = p_vkAcquireNextImageKHR(g_device, g_swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &index);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-        make_swapchain();
-        return;
+
+    static bool g_lsfg_was_on = false;
+    const bool use_lsfg = lsfg_enabled();
+    if (use_lsfg && !g_lsfg_was_on) {
+        g_lsfg_was_on = true;
+        lsfg_resume();
+    } else if (!use_lsfg && g_lsfg_was_on) {
+        g_lsfg_was_on = false;
+        lsfg_flush_and_pause();
     }
-    if (!check(r, "vkAcquireNextImageKHR") || !begin()) return;
+
     static uint64_t probes = 0;
-    gpu_probe_record(g_cb, ++probes);  // NX_GPU_PROBE (nvn_gpu_probe.cpp)
+    static uint64_t presents = 0;
     GpuImage* src = image_of(texture);
     int32_t hud_crop[4];  // NX_HUD_1080: the window texture is 3/2 of its guest size, and so is the crop
     if (src && src->hud && crop) {
@@ -1199,6 +1231,60 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
             src->present_crop_h = int32_t(src->height);
         }
     }
+
+    // LSFG Frame Generation path: compute optical flow + intermediate frames in g_cb, then hand the
+    // generated + real batch to lsfg-pacer for evenly paced high-Hz presentation without stalling gpu_submit().
+    if (use_lsfg && src) {
+        if (lsfg_take_swapchain_remake() && !make_swapchain()) return;
+        lsfg_begin_frame();
+        if (!begin()) return;
+        gpu_probe_record(g_cb, ++probes);
+        if (src->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+            transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkClearColorValue v{{0.08f, 0.08f, 0.1f, 1.0f}};
+            VkImageSubresourceRange rr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            p_vkCmdClearColorImage(g_cb, src->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rr);
+        }
+        present_pass_tick_overlays(g_cb);
+        LsfgBatch batch{};
+        const bool lsfg_ok = lsfg_record_compute(g_cb, *src, crop, origin_ns, batch);
+        const bool shot = present_screenshot_record(g_cb, *src, crop);
+        presents++;
+        if (presents % (presents < 300 ? 60 : 300) == 0) draw_log_stats();
+        if (presents % 60 == 0) log_timing(60), gpu_profile_log(60);
+        if (presents % 300 == 0) zero_draws_log();
+        frame_sig_flush(presents);
+        const bool due = frame_dump_due(presents);
+        bool dump = due;
+        if (dump) transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        dump = dump && frame_dump_record(g_cb, *src);
+        if (async_gpu())
+            frame_submit(VK_NULL_HANDLE, VK_NULL_HANDLE, {}, dump || shot);
+        else
+            end_and_wait(VK_NULL_HANDLE, VK_NULL_HANDLE);
+        if (lsfg_ok) lsfg_publish_batch(batch);
+        replay::written_reset();
+        if (shot) present_screenshot_finish();
+        if (dump) frame_dump_write(*src, presents);
+        if (due) debug_dump_textures(presents);
+        debug_hud_dump(presents);
+        g_replay_frame.fetch_add(1, std::memory_order_relaxed);
+        trim_idle_images();
+        drs_step_frame();
+        plat::frame_presented();  // counts native rendered frames only (never generated frames)
+        g_replay_presents.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    uint32_t index = 0;
+    VkSemaphore acquired = async_gpu() ? frame_acquire_semaphore() : g_acquired;
+    VkResult r = p_vkAcquireNextImageKHR(g_device, g_swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &index);
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+        make_swapchain();
+        return;
+    }
+    if (!check(r, "vkAcquireNextImageKHR") || !begin()) return;
+    gpu_probe_record(g_cb, ++probes);  // NX_GPU_PROBE (nvn_gpu_probe.cpp)
     GpuImage dst;
     dst.image = g_sc_images[index];
     dst.format = g_sc_format;
@@ -1227,7 +1313,6 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
     }
     if (!drawn) transition(g_cb, dst, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-    static uint64_t presents = 0;
     presents++;
     if (presents % (presents < 300 ? 60 : 300) == 0) draw_log_stats();
     if (presents % 60 == 0) log_timing(60), gpu_profile_log(60);
@@ -1267,7 +1352,10 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
         times.swapchainCount = 1, times.pTimes = &when;
         pi.pNext = &times;
     }
-    r = p_vkQueuePresentKHR(g_queue, &pi);
+    {
+        std::lock_guard<std::mutex> qlk(g_queue_mtx);
+        r = p_vkQueuePresentKHR(g_queue, &pi);
+    }
     if (g_past_timing && origin_ns && r >= 0 && (when.presentID & 7) == 0) {  // the pictures that reached the screen since the last present
         VkPastPresentationTimingGOOGLE past[16];
         uint32_t n = 16;

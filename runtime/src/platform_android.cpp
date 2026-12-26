@@ -62,6 +62,9 @@ void pipeline_cache_save();
 void present_reload_live_settings();
 void draw_refresh_config();
 void request_screenshot(int delay_frames = 0);
+void lsfg_reload_config();
+void lsfg_flush_and_pause();
+void lsfg_telemetry_summary(char* out, size_t cap);
 }
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -884,11 +887,31 @@ void game_thread(void*) {
 
 void request_immersive();  // below: runs on the UI thread
 void maybe_check_initial_controller();  // below: runs on the UI thread
+void request_display_mode_ui();  // below: runs on the UI thread
 
-// The panel's refresh while the game shows (Android 11+): 60 Hz, the rate of our vsync event (hle_vi.cpp) and the
-// most the game presents. A 90 Hz panel (Lenovo Tab M11) showed a 30 fps frame for 3 refreshes or, when a present
-// landed next to a refresh, 2 or 4: uneven motion in films and cutscenes. NX_WINDOW_HZ=<hz>: another rate, 0: leave
-// the panel's own.
+std::atomic<float> g_display_cur_hz{60.0f};
+std::atomic<float> g_display_max_hz{60.0f};
+std::atomic<float> g_requested_hz{60.0f};
+
+float compute_target_window_hz() {
+    if (const char* e = getenv("NX_WINDOW_HZ"); e && e[0]) return float(std::atof(e));
+    const char* lsfg = getenv("NX_LSFG");
+    const bool lsfg_on = lsfg && (lsfg[0] == '1' || lsfg[0] == 't' || lsfg[0] == 'T');
+    if (!lsfg_on) return 60.0f;
+    const float max_hz = std::max(60.0f, g_display_max_hz.load(std::memory_order_relaxed));
+    if (const char* tf = getenv("NX_LSFG_TARGET_FPS"); tf && tf[0]) {
+        const float t = float(std::atoi(tf));
+        if (t >= 30.0f) return std::clamp(t, 60.0f, max_hz);
+    }
+    int mult = 2;
+    if (const char* m = getenv("NX_LSFG_MULT"); m && m[0]) mult = std::clamp(std::atoi(m), 2, 4);
+    const char* cap = getenv("NX_FPS_CAP");
+    const float base = (cap && std::atoi(cap) >= 55) ? 60.0f : 30.0f;
+    return std::clamp(base * float(mult), 60.0f, max_hz);
+}
+
+// The panel's refresh while the game shows (Android 11+): 60 Hz by default (matching hle_vi.cpp's 60 Hz vsync),
+// or 60/90/120+ Hz when LSFG frame generation is enabled. NX_WINDOW_HZ=<hz> overrides both; 0 leaves panel default.
 void request_frame_rate(ANativeWindow* w) {
     // Android 12+: the switch even when it is not seamless (60 <-> 90 Hz on the Tab M11 is not: the plain request
     // was accepted and ignored); Android 11: the plain request.
@@ -898,13 +921,18 @@ void request_frame_rate(ANativeWindow* w) {
     static const auto set = reinterpret_cast<SetFrameRate>(lib ? dlsym(lib, "ANativeWindow_setFrameRate") : nullptr);
     static const auto set_always = reinterpret_cast<SetFrameRateStrategy>(
         lib ? dlsym(lib, "ANativeWindow_setFrameRateWithChangeStrategy") : nullptr);
-    const char* e = getenv("NX_WINDOW_HZ");
-    const float hz = e ? float(std::atof(e)) : 60.0f;
+    const char* lsfg = getenv("NX_LSFG");
+    const bool lsfg_on = lsfg && (lsfg[0] == '1' || lsfg[0] == 't' || lsfg[0] == 'T');
+    const float hz = compute_target_window_hz();
+    g_requested_hz.store(hz, std::memory_order_relaxed);
+    request_display_mode_ui();
     if (!w || hz <= 0) return;
     if (!set && !set_always) return nx::log("android: no ANativeWindow_setFrameRate (Android 10 or older): the panel's own rate");
-    int32_t r = set_always ? set_always(w, hz, 1 /* COMPATIBILITY_FIXED_SOURCE */, 1 /* CHANGE_FRAME_RATE_ALWAYS */)
-                           : set(w, hz, 1);
-    nx::log("android: window frame rate %.0f Hz requested (%d%s)", double(hz), int(r), set_always ? ", even if not seamless" : "");
+    const int8_t compat = lsfg_on ? 0 /* COMPATIBILITY_DEFAULT */ : 1 /* COMPATIBILITY_FIXED_SOURCE */;
+    int32_t r = set_always ? set_always(w, hz, compat, 1 /* CHANGE_FRAME_RATE_ALWAYS */)
+                           : set(w, hz, compat);
+    nx::log("android: window frame rate %.0f Hz requested (%d%s%s)", double(hz), int(r),
+            set_always ? ", even if not seamless" : "", lsfg_on ? ", lsfg" : "");
 }
 
 void on_cmd(android_app* app, int32_t cmd) {
@@ -934,6 +962,7 @@ void on_cmd(android_app* app, int32_t cmd) {
             break;
         }
         case APP_CMD_TERM_WINDOW:  // the window goes away once this returns
+            nx::nvn::lsfg_flush_and_pause();
             g_window = nullptr;
             g_visible = false;
             nx::nvn::pipeline_cache_save();
@@ -1239,6 +1268,143 @@ void check_initial_controller_ui(JNIEnv* env) {
     else if (g_activity) maybe_show_first_run_peek_ui(env, g_activity->clazz);
 }
 
+void apply_display_mode_ui(JNIEnv* env, jobject act) {
+    if (!env || !act) return;
+    jclass actc = env->GetObjectClass(act);
+    if (!actc || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return;
+    }
+    jobject display = nullptr;
+    if (android_get_device_api_level() >= 30) {
+        jmethodID get_disp = env->GetMethodID(actc, "getDisplay", "()Landroid/view/Display;");
+        if (get_disp && !env->ExceptionCheck()) display = env->CallObjectMethod(act, get_disp);
+        if (env->ExceptionCheck()) { env->ExceptionClear(); display = nullptr; }
+    }
+    if (!display) {
+        jmethodID get_wm = env->GetMethodID(actc, "getWindowManager", "()Landroid/view/WindowManager;");
+        if (get_wm && !env->ExceptionCheck()) {
+            jobject wm = env->CallObjectMethod(act, get_wm);
+            if (wm && !env->ExceptionCheck()) {
+                jclass wmc = env->GetObjectClass(wm);
+                jmethodID def_disp = wmc ? env->GetMethodID(wmc, "getDefaultDisplay", "()Landroid/view/Display;") : nullptr;
+                if (def_disp && !env->ExceptionCheck()) display = env->CallObjectMethod(wm, def_disp);
+                if (wmc) env->DeleteLocalRef(wmc);
+                env->DeleteLocalRef(wm);
+            }
+        }
+        if (env->ExceptionCheck()) { env->ExceptionClear(); display = nullptr; }
+    }
+    float cur_hz = 60.0f;
+    float max_hz = 60.0f;
+    int best_mode_id = 0;
+    float best_mode_hz = 0.0f;
+    if (display) {
+        jclass dc = env->GetObjectClass(display);
+        if (dc && !env->ExceptionCheck()) {
+            jmethodID get_rr = env->GetMethodID(dc, "getRefreshRate", "()F");
+            if (get_rr && !env->ExceptionCheck()) {
+                float rr = env->CallFloatMethod(display, get_rr);
+                if (!env->ExceptionCheck() && rr >= 24.0f && rr <= 360.0f) {
+                    cur_hz = rr;
+                    max_hz = std::max(max_hz, rr);
+                }
+            }
+            if (env->ExceptionCheck()) env->ExceptionClear();
+
+            // Query Display.getSupportedModes() (API 23+) to find max supported refresh rate & optimal mode ID.
+            jmethodID get_mode = env->GetMethodID(dc, "getMode", "()Landroid/view/Display$Mode;");
+            jmethodID get_modes = env->GetMethodID(dc, "getSupportedModes", "()[Landroid/view/Display$Mode;");
+            jobject cur_mode = (get_mode && !env->ExceptionCheck()) ? env->CallObjectMethod(display, get_mode) : nullptr;
+            if (env->ExceptionCheck()) { env->ExceptionClear(); cur_mode = nullptr; }
+            jobjectArray modes = (get_modes && !env->ExceptionCheck())
+                                     ? static_cast<jobjectArray>(env->CallObjectMethod(display, get_modes))
+                                     : nullptr;
+            if (env->ExceptionCheck()) { env->ExceptionClear(); modes = nullptr; }
+            if (cur_mode && modes) {
+                jclass mc = env->GetObjectClass(cur_mode);
+                jmethodID m_w = mc ? env->GetMethodID(mc, "getPhysicalWidth", "()I") : nullptr;
+                jmethodID m_h = mc ? env->GetMethodID(mc, "getPhysicalHeight", "()I") : nullptr;
+                jmethodID m_rr = mc ? env->GetMethodID(mc, "getRefreshRate", "()F") : nullptr;
+                jmethodID m_id = mc ? env->GetMethodID(mc, "getModeId", "()I") : nullptr;
+                if (m_w && m_h && m_rr && m_id && !env->ExceptionCheck()) {
+                    const jint cw = env->CallIntMethod(cur_mode, m_w);
+                    const jint ch = env->CallIntMethod(cur_mode, m_h);
+                    const jsize len = env->GetArrayLength(modes);
+                    // First pass: discover true panel max_hz at the active physical resolution.
+                    for (jsize i = 0; i < len; i++) {
+                        jobject m = env->GetObjectArrayElement(modes, i);
+                        if (!m) continue;
+                        if (env->CallIntMethod(m, m_w) == cw && env->CallIntMethod(m, m_h) == ch) {
+                            float rr = env->CallFloatMethod(m, m_rr);
+                            if (rr > max_hz && rr <= 360.0f) max_hz = rr;
+                        }
+                        env->DeleteLocalRef(m);
+                    }
+                    g_display_max_hz.store(max_hz, std::memory_order_relaxed);
+                    const float target_hz = compute_target_window_hz();
+                    g_requested_hz.store(target_hz, std::memory_order_relaxed);
+                    // Second pass: pick the lowest mode >= target_hz - 0.5, else the highest available mode.
+                    float best_diff = 1e9f;
+                    for (jsize i = 0; i < len; i++) {
+                        jobject m = env->GetObjectArrayElement(modes, i);
+                        if (!m) continue;
+                        if (env->CallIntMethod(m, m_w) == cw && env->CallIntMethod(m, m_h) == ch) {
+                            float rr = env->CallFloatMethod(m, m_rr);
+                            jint mid = env->CallIntMethod(m, m_id);
+                            float diff = (rr >= target_hz - 0.5f) ? (rr - target_hz) : (1000.0f + (target_hz - rr));
+                            if (diff < best_diff) {
+                                best_diff = diff;
+                                best_mode_id = int(mid);
+                                best_mode_hz = rr;
+                            }
+                        }
+                        env->DeleteLocalRef(m);
+                    }
+                }
+                if (mc) env->DeleteLocalRef(mc);
+            }
+            if (modes) env->DeleteLocalRef(modes);
+            if (cur_mode) env->DeleteLocalRef(cur_mode);
+            env->DeleteLocalRef(dc);
+        }
+        env->DeleteLocalRef(display);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    g_display_cur_hz.store(best_mode_hz > 0.0f ? best_mode_hz : cur_hz, std::memory_order_relaxed);
+    g_display_max_hz.store(max_hz, std::memory_order_relaxed);
+
+    // Apply preferredDisplayModeId / preferredRefreshRate to the Activity Window.
+    jmethodID get_win = env->GetMethodID(actc, "getWindow", "()Landroid/view/Window;");
+    if (get_win && !env->ExceptionCheck()) {
+        jobject win = env->CallObjectMethod(act, get_win);
+        if (win && !env->ExceptionCheck()) {
+            jclass wc = env->GetObjectClass(win);
+            jmethodID get_attrs = wc ? env->GetMethodID(wc, "getAttributes", "()Landroid/view/WindowManager$LayoutParams;") : nullptr;
+            jmethodID set_attrs = wc ? env->GetMethodID(wc, "setAttributes", "(Landroid/view/WindowManager$LayoutParams;)V") : nullptr;
+            if (get_attrs && set_attrs && !env->ExceptionCheck()) {
+                jobject lp = env->CallObjectMethod(win, get_attrs);
+                if (lp && !env->ExceptionCheck()) {
+                    jclass lpc = env->GetObjectClass(lp);
+                    jfieldID f_mode = lpc ? env->GetFieldID(lpc, "preferredDisplayModeId", "I") : nullptr;
+                    jfieldID f_rr = lpc ? env->GetFieldID(lpc, "preferredRefreshRate", "F") : nullptr;
+                    if (f_mode && best_mode_id > 0) env->SetIntField(lp, f_mode, best_mode_id);
+                    if (f_rr) env->SetFloatField(lp, f_rr, best_mode_hz > 0.0f ? best_mode_hz : g_requested_hz.load(std::memory_order_relaxed));
+                    env->CallVoidMethod(win, set_attrs, lp);
+                    if (lpc) env->DeleteLocalRef(lpc);
+                    env->DeleteLocalRef(lp);
+                }
+            }
+            if (wc) env->DeleteLocalRef(wc);
+            env->DeleteLocalRef(win);
+        }
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(actc);
+    nx::log("android: display refresh cur=%.0f Hz, max=%.0f Hz, modeId=%d (%.0f Hz)", double(cur_hz),
+            double(max_hz), best_mode_id, double(best_mode_hz));
+}
+
 int on_ui_request(int fd, int, void*) {
     bool do_immersive = false;
     bool do_toast = false;
@@ -1246,6 +1412,7 @@ int on_ui_request(int fd, int, void*) {
     bool do_check_ctrl = false;
     bool do_qm_drag = false;
     bool do_qm_release = false;
+    bool do_display_mode = false;
     int sfx_mask = 0;
     char buf[16];
     ssize_t n;
@@ -1258,12 +1425,14 @@ int on_ui_request(int fd, int, void*) {
             else if (buf[i] == 7) do_check_ctrl = true;
             else if (buf[i] == 8) do_qm_drag = true;
             else if (buf[i] == 9) do_qm_release = true;
+            else if (buf[i] == 10) do_display_mode = true;
         }
     }
     if (g_activity && do_immersive) {
         hide_system_bars(g_activity->env, g_activity->clazz);
         install_edge_exclusion_ui(g_activity->env, g_activity->clazz);
     }
+    if (g_activity && do_display_mode) apply_display_mode_ui(g_activity->env, g_activity->clazz);
     if (g_activity && do_check_ctrl) check_initial_controller_ui(g_activity->env);
     if (g_activity && do_toast) {
         std::string msg;
@@ -1301,9 +1470,21 @@ void request_immersive() {
     if (g_ui_pipe[1] >= 0) (void)write(g_ui_pipe[1], &c, 1);
 }
 
+void request_display_mode_ui() {
+    char c = 10;
+    if (g_ui_pipe[1] >= 0) (void)write(g_ui_pipe[1], &c, 1);
+}
+
 }  // namespace
 
 namespace nx::plat {
+float display_refresh_hz() { return g_display_cur_hz.load(std::memory_order_relaxed); }
+float display_max_refresh_hz() { return g_display_max_hz.load(std::memory_order_relaxed); }
+void update_window_frame_rate() {
+    ANativeWindow* w = g_window;
+    if (w) request_frame_rate(w);
+    else request_display_mode_ui();
+}
 void show_toast(const char* msg) {
     if (!msg || !msg[0] || g_ui_pipe[1] < 0) return;
     {
@@ -2364,6 +2545,14 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_p5rrecomp_QuickMenuOverlay_nati
             nx::plat::input_reload_live_settings();
         } else if (std::strcmp(kc, "NX_VIBRATION") == 0) {
             g_rumble_pct.store(-1, std::memory_order_relaxed);
+        } else if (std::strcmp(kc, "NX_LSFG") == 0 ||
+                   std::strcmp(kc, "NX_LSFG_MULT") == 0 ||
+                   std::strcmp(kc, "NX_LSFG_QUALITY") == 0 ||
+                   std::strcmp(kc, "NX_LSFG_TARGET_FPS") == 0 ||
+                   std::strcmp(kc, "NX_LSFG_ADAPTIVE") == 0 ||
+                   std::strcmp(kc, "NX_LSFG_STATS") == 0) {
+            nx::nvn::lsfg_reload_config();
+            nx::nvn::present_reload_live_settings();
         } else if (std::strcmp(kc, "NX_FPS_MODE") == 0 ||
                    std::strcmp(kc, "NX_COLOR_PROFILE") == 0 ||
                    std::strcmp(kc, "NX_STRETCH") == 0 ||
@@ -2391,21 +2580,26 @@ extern "C" JNIEXPORT jstring JNICALL Java_io_github_p5rrecomp_QuickMenuOverlay_n
     if (!env) return nullptr;
     const auto m = nx::plat::read_system_metrics();
     char buf[128] = "";
-    if (!m.valid) {
-        return env->NewStringUTF("");
-    }
     std::string s;
-    if (m.ram_mb > 0) {
-        std::snprintf(buf, sizeof buf, "%u MB", m.ram_mb);
-        s += buf;
+    if (m.valid) {
+        if (m.ram_mb > 0) {
+            std::snprintf(buf, sizeof buf, "%u MB", m.ram_mb);
+            s += buf;
+        }
+        if (m.battery_pct >= 0) {
+            std::snprintf(buf, sizeof buf, "%s%d%%", s.empty() ? "" : " | ", m.battery_pct);
+            s += buf;
+        }
+        if (m.temp_c > 0.0f) {
+            std::snprintf(buf, sizeof buf, "%s%.1f C", s.empty() ? "" : " | ", m.temp_c);
+            s += buf;
+        }
     }
-    if (m.battery_pct >= 0) {
-        std::snprintf(buf, sizeof buf, "%s%d%%", s.empty() ? "" : " | ", m.battery_pct);
-        s += buf;
-    }
-    if (m.temp_c > 0.0f) {
-        std::snprintf(buf, sizeof buf, "%s%.1f C", s.empty() ? "" : " | ", m.temp_c);
-        s += buf;
+    char fg_buf[64] = "";
+    nx::nvn::lsfg_telemetry_summary(fg_buf, sizeof fg_buf);
+    if (fg_buf[0]) {
+        if (!s.empty()) s += " | ";
+        s += fg_buf;
     }
     return env->NewStringUTF(s.c_str());
 }
@@ -2560,6 +2754,12 @@ extern "C" void android_main(android_app* app) {
         unsetenv("NX_STICK_RECENTER");
         unsetenv("NX_ACHIEVEMENTS");
         unsetenv("NX_ACHIEVEMENT_TOAST");
+        unsetenv("NX_LSFG");
+        unsetenv("NX_LSFG_MULT");
+        unsetenv("NX_LSFG_QUALITY");
+        unsetenv("NX_LSFG_TARGET_FPS");
+        unsetenv("NX_LSFG_ADAPTIVE");
+        unsetenv("NX_LSFG_STATS");
         std::ifstream f(g_root + "/config.txt");
         std::string line;
         while (std::getline(f, line)) {
@@ -2575,6 +2775,7 @@ extern "C" void android_main(android_app* app) {
         g_rumble_pct.store(-1, std::memory_order_relaxed);
         touch_reload_live_settings();
         input_reload_live_settings();
+        nx::nvn::lsfg_reload_config();
         nx::nvn::present_reload_live_settings();
         g_ctrl_toast_shown.store(false, std::memory_order_relaxed);
         g_initial_ctrl_checked.store(false, std::memory_order_relaxed);

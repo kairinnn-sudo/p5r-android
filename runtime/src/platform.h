@@ -80,6 +80,10 @@ void screen_size(uint32_t& w, uint32_t& h);  // the display's own size, landscap
 float screen_smallest_width_dp();
 // The render scale to use when the player sets none: 1 on fast GPUs, less on slower ones (Android).
 float default_render_scale();
+// Display refresh rates (Hz) and dynamic window refresh-rate update for high-Hz frame generation.
+float display_refresh_hz();
+float display_max_refresh_hz();
+void update_window_frame_rate();
 
 // NpadButton bits (Nintendo layout: A is the right face button, B the bottom one).
 enum : uint64_t {

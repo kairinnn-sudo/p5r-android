@@ -289,6 +289,9 @@ void window_size(uint32_t& w, uint32_t& h) {
 void screen_size(uint32_t& w, uint32_t& h) { window_size(w, h); }
 float screen_smallest_width_dp() { return 392.0f; }
 float default_render_scale() { return 1.0f; }
+float display_refresh_hz() { return 60.0f; }
+float display_max_refresh_hz() { return 120.0f; }
+void update_window_frame_rate() {}
 
 // ---- input: first SDL gamepad + keyboard (sampled on the main thread) -----------------------------------------
 

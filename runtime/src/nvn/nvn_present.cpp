@@ -18,6 +18,7 @@
 #include <thread>
 #include <vector>
 
+#include "nvn_lsfg.h"
 #include "nvn_vk.h"
 #include "platform.h"
 #if defined(__ANDROID__)
@@ -238,15 +239,18 @@ enum class HudPos : uint8_t { TL = 0, TC = 1, TR = 2, BL = 3, BC = 4, BR = 5 };
 enum class HudSize : uint8_t { Small = 0, Medium = 1, Large = 2 };
 enum class HudBg : uint8_t { Dark = 0, Transparent = 1 };
 
-constexpr uint32_t kHudTexW = 640;
-constexpr uint32_t kHudTexH = 64;
+constexpr uint32_t kHudTexW = 768;
+constexpr uint32_t kHudTexH = 104;
 constexpr uint32_t kHudTexBytes = kHudTexW * kHudTexH * 4;
+
+std::mutex g_overlay_snap_mtx;  // protects HUD/toast visibility & dimensions read by lsfg-pacer
 
 struct HudState {
     HudMode mode = HudMode::Off;
     HudPos pos = HudPos::TL;
     HudSize size = HudSize::Medium;
     HudBg bg = HudBg::Dark;
+    bool fg_stats = false;
     bool cfg_loaded = false;
 
     GpuImage img{};
@@ -297,11 +301,16 @@ void hud_reload_config() {
         if (std::strcmp(b, "transparent") == 0) bg = HudBg::Transparent;
     }
 
-    if (mode != g_hud.mode || pos != g_hud.pos || sz != g_hud.size || bg != g_hud.bg || !g_hud.cfg_loaded) {
+    const bool fg_stats = lsfg_stats_wanted();
+
+    if (mode != g_hud.mode || pos != g_hud.pos || sz != g_hud.size || bg != g_hud.bg ||
+        fg_stats != g_hud.fg_stats || !g_hud.cfg_loaded) {
+        std::lock_guard<std::mutex> lk(g_overlay_snap_mtx);
         g_hud.mode = mode;
         g_hud.pos = pos;
         g_hud.size = sz;
         g_hud.bg = bg;
+        g_hud.fg_stats = fg_stats;
         g_hud.cfg_loaded = true;
         g_hud.force_redraw = true;
     }
@@ -561,7 +570,8 @@ bool hud_ensure_image() {
 
 void hud_tick_and_upload(VkCommandBuffer cb) {
     if (!g_hud.cfg_loaded) hud_reload_config();
-    if (g_hud.mode == HudMode::Off || !g.hud) return;
+    const bool fg_on = g_hud.fg_stats;
+    if ((g_hud.mode == HudMode::Off && !fg_on) || !g.hud) return;
 
     const uint64_t now = plat::monotonic_ns();
     if (g_hud.prev_ns != 0 && now > g_hud.prev_ns) {
@@ -631,17 +641,22 @@ void hud_tick_and_upload(VkCommandBuffer cb) {
     constexpr uint8_t kLblR = 176, kLblG = 176, kLblB = 184;
     constexpr uint8_t kSepR = 128, kSepG = 128, kSepB = 138;
     constexpr uint8_t kValR = 246, kValG = 245, kValB = 240;
+    constexpr uint8_t kFgR  = 236, kFgG  = 56,  kFgB  = 64;   // P5 crimson accent for active FrameGen
+    constexpr uint8_t kWrnR = 248, kWrnG = 200, kWrnB = 60;   // P5 amber for clamped/limited state
 
-    HudLine l1{}, l2{};
+    HudLine lines[3]{};
+    uint32_t line_count = 0;
     char tmp[32];
     uint8_t fr, fg, fb;
     fps_color(fps, fr, fg, fb);
 
     if (g_hud.mode == HudMode::Simple) {
+        HudLine& l1 = lines[line_count++];
         std::snprintf(tmp, sizeof tmp, "%u", unsigned(std::clamp<long>(std::lround(fps), 0, 999)));
         l1.add(tmp, fr, fg, fb);
         l1.add(" FPS", kLblR, kLblG, kLblB);
     } else if (g_hud.mode == HudMode::Compact) {
+        HudLine& l1 = lines[line_count++];
         std::snprintf(tmp, sizeof tmp, "%u", unsigned(std::clamp<long>(std::lround(fps), 0, 999)));
         l1.add(tmp, fr, fg, fb);
         l1.add(" FPS", kLblR, kLblG, kLblB);
@@ -659,7 +674,8 @@ void hud_tick_and_upload(VkCommandBuffer cb) {
             std::snprintf(tmp, sizeof tmp, "%s%.1fW", sys.charging ? "+" : "", sys.power_w);
             l1.add(tmp, kValR, kValG, kValB);
         }
-    } else {
+    } else if (g_hud.mode == HudMode::Full) {
+        HudLine& l1 = lines[line_count++];
         l1.add("FPS ", kLblR, kLblG, kLblB);
         std::snprintf(tmp, sizeof tmp, "%.1f", std::clamp(fps, 0.0, 999.9));
         l1.add(tmp, fr, fg, fb);
@@ -680,6 +696,7 @@ void hud_tick_and_upload(VkCommandBuffer cb) {
             l1.add(tmp, kValR, kValG, kValB);
         }
 
+        HudLine l2{};
         bool any2 = false;
         if (sys.ram_mb > 0) {
             l2.add("RAM ", kLblR, kLblG, kLblB);
@@ -709,14 +726,81 @@ void hud_tick_and_upload(VkCommandBuffer cb) {
             l2.add("BAT ", kLblR, kLblG, kLblB);
             std::snprintf(tmp, sizeof tmp, "%d%%%s", sys.battery_pct, (sys.charging && sys.power_w <= 0.0f) ? "+" : "");
             l2.add(tmp, kValR, kValG, kValB);
+            any2 = true;
+        }
+        if (any2) lines[line_count++] = l2;
+    }
+
+    // Frame Generation Statistics (NX_LSFG_STATS=1): displays Original FPS, Generated FPS, Output FPS,
+    // Frame Generation Ratio, GPU Processing Time, and Estimated Frame Generation Latency.
+    if (fg_on && line_count < 3) {
+        const LsfgStats s = lsfg_get_stats();
+        const double orig = s.enabled && s.orig_fps > 0.5f ? double(s.orig_fps) : fps;
+        const double gen = s.enabled ? double(s.gen_fps) : 0.0;
+        const double out = s.enabled && s.out_fps > 0.5f ? double(s.out_fps) : orig;
+        const double ratio = s.enabled && orig > 0.5 ? (out / orig) : 1.0;
+
+        if (line_count <= 1) {
+            // Plenty of room for 2 crisp FrameGen lines.
+            HudLine& fg1 = lines[line_count++];
+            fg1.add("LSFG ", s.active ? kFgR : kLblR, s.active ? kFgG : kLblG, s.active ? kFgB : kLblB);
+            fg1.add("ORIG ", kLblR, kLblG, kLblB);
+            std::snprintf(tmp, sizeof tmp, "%.1f", std::clamp(orig, 0.0, 999.9));
+            fg1.add(tmp, fr, fg, fb);
+            fg1.add(" | GEN ", kSepR, kSepG, kSepB);
+            std::snprintf(tmp, sizeof tmp, "%.1f", std::clamp(gen, 0.0, 999.9));
+            fg1.add(tmp, s.active ? kValR : kLblR, s.active ? kValG : kLblG, s.active ? kValB : kLblB);
+            fg1.add(" | OUT ", kSepR, kSepG, kSepB);
+            std::snprintf(tmp, sizeof tmp, "%.1f", std::clamp(out, 0.0, 999.9));
+            fg1.add(tmp, kValR, kValG, kValB);
+            fg1.add(" | ", kSepR, kSepG, kSepB);
+            std::snprintf(tmp, sizeof tmp, "%.2fX", std::clamp(ratio, 0.0, 9.99));
+            fg1.add(tmp, (s.unstable_clamped || s.display_clamped) ? kWrnR : kFgR,
+                    (s.unstable_clamped || s.display_clamped) ? kWrnG : kFgG,
+                    (s.unstable_clamped || s.display_clamped) ? kWrnB : kFgB);
+
+            HudLine& fg2 = lines[line_count++];
+            fg2.add("FG GPU ", kLblR, kLblG, kLblB);
+            std::snprintf(tmp, sizeof tmp, "%.1fms", std::clamp<double>(s.gpu_ms, 0.0, 999.9));
+            fg2.add(tmp, kValR, kValG, kValB);
+            fg2.add(" | LAT ", kSepR, kSepG, kSepB);
+            std::snprintf(tmp, sizeof tmp, "%.1fms", std::clamp<double>(s.latency_ms, 0.0, 999.9));
+            fg2.add(tmp, kValR, kValG, kValB);
+            fg2.add(" | ", kSepR, kSepG, kSepB);
+            if (!s.enabled) {
+                fg2.add("OFF", kLblR, kLblG, kLblB);
+            } else if (s.unsupported) {
+                fg2.add("UNSUP", kFgR, kFgG, kFgB);
+            } else {
+                std::snprintf(tmp, sizeof tmp, "%uX/%.0fHZ", s.active_mult, std::clamp<double>(s.display_hz, 30.0, 360.0));
+                fg2.add(tmp, kValR, kValG, kValB);
+                if (s.unstable_clamped) fg2.add(" LIM", kWrnR, kWrnG, kWrnB);
+            }
+        } else {
+            // Compact single third line when Full 2-line HUD is already active.
+            HudLine& fg1 = lines[line_count++];
+            fg1.add("FG ", s.active ? kFgR : kLblR, s.active ? kFgG : kLblG, s.active ? kFgB : kLblB);
+            std::snprintf(tmp, sizeof tmp, "%.0f+%.0f/%.0f", orig, gen, out);
+            fg1.add(tmp, kValR, kValG, kValB);
+            std::snprintf(tmp, sizeof tmp, " %.1fX", ratio);
+            fg1.add(tmp, kFgR, kFgG, kFgB);
+            fg1.add(" GPU ", kLblR, kLblG, kLblB);
+            std::snprintf(tmp, sizeof tmp, "%.1fms", std::clamp<double>(s.gpu_ms, 0.0, 999.9));
+            fg1.add(tmp, kValR, kValG, kValB);
+            fg1.add(" LAT ", kLblR, kLblG, kLblB);
+            std::snprintf(tmp, sizeof tmp, "%.1fms", std::clamp<double>(s.latency_ms, 0.0, 999.9));
+            fg1.add(tmp, kValR, kValG, kValB);
         }
     }
 
-    const bool two_lines = l2.len > 0;
+    if (line_count == 0) return;
+
     const uint32_t pad_x = 12, pad_y = 8, line_h = 14, row_gap = 8;
-    const uint32_t max_text_w = std::max(l1.width_px(), l2.width_px());
+    uint32_t max_text_w = 0;
+    for (uint32_t i = 0; i < line_count; i++) max_text_w = std::max(max_text_w, lines[i].width_px());
     const uint32_t hud_w = std::clamp<uint32_t>(max_text_w + pad_x * 2, 32u, kHudTexW);
-    const uint32_t hud_h = two_lines ? (pad_y * 2 + line_h * 2 + row_gap) : (pad_y * 2 + line_h);
+    const uint32_t hud_h = std::min<uint32_t>(
+        pad_y * 2 + line_h * line_count + row_gap * (line_count - 1u), kHudTexH);
 
     if (g_hud.pixels.size() != kHudTexW * kHudTexH) g_hud.pixels.resize(kHudTexW * kHudTexH);
     std::memset(g_hud.pixels.data(), 0, kHudTexBytes);
@@ -743,8 +827,9 @@ void hud_tick_and_upload(VkCommandBuffer cb) {
         }
     }
 
-    hud_draw_line(px, l1, pad_x, pad_y, transparent_bg);
-    if (two_lines) hud_draw_line(px, l2, pad_x, pad_y + line_h + row_gap, transparent_bg);
+    for (uint32_t i = 0; i < line_count; i++) {
+        hud_draw_line(px, lines[i], pad_x, pad_y + i * (line_h + row_gap), transparent_bg);
+    }
 
     Upload st = upload_alloc(kHudTexBytes, 256);
     if (!st.ptr) return;
@@ -760,9 +845,12 @@ void hud_tick_and_upload(VkCommandBuffer cb) {
     p_vkCmdCopyBufferToImage(cb, st.buffer, g_hud.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
     transition(cb, g_hud.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
-    g_hud.content_w = hud_w;
-    g_hud.content_h = hud_h;
-    g_hud.has_texture = true;
+    {
+        std::lock_guard<std::mutex> lk(g_overlay_snap_mtx);
+        g_hud.content_w = hud_w;
+        g_hud.content_h = hud_h;
+        g_hud.has_texture = true;
+    }
 }
 
 // ---- Achievement Unlock Toast (lazy GPU image, zero cost when idle) -----------------------------------------------
@@ -1576,10 +1664,7 @@ bool present_pass_targets(VkFormat format, const std::vector<VkImage>& images, V
     return true;
 }
 
-bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop, uint32_t index) {
-    if (!g.pipeline || index >= g.framebuffers.size() || !src.view || src.levels != 1 || src.layers != 1 ||
-        src.view_type != VK_IMAGE_VIEW_TYPE_2D || !(src.aspect & VK_IMAGE_ASPECT_COLOR_BIT))
-        return false;
+static void present_pass_check_live_config() {
     const uint32_t cfg_gen = g_present_cfg_gen.load(std::memory_order_acquire);
     if (cfg_gen != g_present_cfg_seen) {
         g_present_cfg_seen = cfg_gen;
@@ -1611,9 +1696,44 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
             if (fxaa_on() && !g.fxaa) build_pipeline(g.render_pass, kFxaa, sizeof kFxaa, &g.fxaa);
         }
     }
-    transition(cb, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+void present_pass_tick_overlays(VkCommandBuffer cb) {
+    if (!g.pipeline) return;
+    present_pass_check_live_config();
     hud_tick_and_upload(cb);
     toast_tick_and_upload(cb);
+}
+
+VkDescriptorSetLayout present_pass_set_layout() { return g.set_layout; }
+VkSampler present_pass_sampler() { return g.sampler; }
+
+static void write_external_present_set(VkDescriptorSet set, VkImageView view, VkBuffer ubo_buf) {
+    VkDescriptorImageInfo ii{g.sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorBufferInfo bi{ubo_buf, 0, kOverlayBytes};
+    VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    w[0].dstSet = set, w[0].descriptorCount = 1, w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w[0].pImageInfo = &ii;
+    w[1].dstSet = set, w[1].dstBinding = 1, w[1].descriptorCount = 1,
+    w[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    w[1].pBufferInfo = &bi;
+    p_vkUpdateDescriptorSets(vk_device(), 2, w, 0, nullptr);
+}
+
+static bool present_pass_record_core(VkCommandBuffer cb, GpuImage& src, const int32_t* crop, uint32_t index,
+                                     bool external, VkBuffer ext_ubo_buf, uint8_t* ext_ubo_ptr, uint32_t ext_ubo_off,
+                                     VkDescriptorSet ext_set_src, VkDescriptorSet ext_set_hud,
+                                     VkDescriptorSet ext_set_toast) {
+    if (!g.pipeline || index >= g.framebuffers.size() || !src.view || src.levels != 1 || src.layers != 1 ||
+        src.view_type != VK_IMAGE_VIEW_TYPE_2D || !(src.aspect & VK_IMAGE_ASPECT_COLOR_BIT))
+        return false;
+
+    if (!external) {
+        present_pass_check_live_config();
+        transition(cb, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        hud_tick_and_upload(cb);
+        toast_tick_and_upload(cb);
+    }
 
     Push p{};
     // Host uv -> upright uv, undoing the clockwise turn the display applies (as vk_present.cpp).
@@ -1644,19 +1764,34 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     // The touch controls (platform_android_input.cpp), in upright uv; none elsewhere.
     plat::OverlayShape shapes[kOverlayMax];
     size_t count = plat::touch_overlay(shapes, kOverlayMax);
-    // The set is cached per (descriptor epoch, view, upload buffer) while dynamic UBO offsets change per frame.
-    Upload ubo = upload_alloc(kOverlayBytes, 256);
-    if (count) {
-        std::memset(ubo.ptr, 0, kOverlayBytes);
-        std::memcpy(static_cast<uint8_t*>(ubo.ptr) + 16 * kOverlayMax, kFont, sizeof kFont);
-        auto* dst = reinterpret_cast<float*>(ubo.ptr);
+
+    VkBuffer ubo_buf = VK_NULL_HANDLE;
+    uint8_t* ubo_ptr = nullptr;
+    uint32_t dyn_off = 0;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (external) {
+        if (!ext_ubo_buf || !ext_ubo_ptr || !ext_set_src) return false;
+        ubo_buf = ext_ubo_buf;
+        ubo_ptr = ext_ubo_ptr;
+        dyn_off = ext_ubo_off;
+        set = ext_set_src;
+        write_external_present_set(set, src.view, ubo_buf);
+    } else {
+        Upload ubo = upload_alloc(kOverlayBytes, 256);
+        ubo_buf = ubo.buffer;
+        ubo_ptr = static_cast<uint8_t*>(ubo.ptr);
+        dyn_off = uint32_t(ubo.offset);
+        set = get_present_set(src.view, ubo_buf);
+        if (!set) return false;
+    }
+    if (count && ubo_ptr) {
+        std::memset(ubo_ptr, 0, kOverlayBytes);
+        std::memcpy(ubo_ptr + 16 * kOverlayMax, kFont, sizeof kFont);
+        auto* dst = reinterpret_cast<float*>(ubo_ptr);
         for (size_t k = 0; k < count; k++)
             dst[4 * k] = shapes[k].x, dst[4 * k + 1] = shapes[k].y, dst[4 * k + 2] = shapes[k].r,
             dst[4 * k + 3] = std::clamp(shapes[k].alpha, 0.0f, 1.0f) + 4.0f * float(shapes[k].label);  // overlay.frag
     }
-    VkDescriptorSet set = get_present_set(src.view, ubo.buffer);
-    if (!set) return false;
-    uint32_t dyn_off = uint32_t(ubo.offset);
     p.off[3] = tw / th;
 
     // Single-pass FP16 SGSR v1, FP16 Mobile FSR 1.0, 9-tap luma CAS, Mobile FXAA, and 0-cost Color Profile grading.
@@ -1679,30 +1814,49 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     p.off[2] = use_sgsr ? (sgsr_sharpness() * prehud_soften) : (std::exp2(-fsr_sharpness()) * prehud_soften);
     p.post[0] = cas_on() ? cas_strength() : (auto_cas_active ? 0.45f : 0.0f);
     fill_color_post(cprof, p.post);
-    if (use_sgsr && !g.fsr_logged) {
-        log("nvn/vk: SGSR v1 (FP16 present): %.0fx%.0f -> %ux%u (gain %.2f%s, color=%d)",
-            cw, ch, out_w, out_h, p.off[2], prehud_ran ? ", pre-HUD active" : "", cprof);
-        g.fsr_logged = true;
-    } else if (sgsr_on() && !g.fsr_logged) {
-        log("nvn/vk: SGSR v1 present 1:1 native (%.0fx%.0f -> %ux%u%s)",
-            cw, ch, out_w, out_h, prehud_ran ? "; 3D upscaled pre-HUD" : "");
-        g.fsr_logged = true;
-    } else if (use_fsr && !g.fsr_logged) {
-        log("nvn/vk: FSR 1 (FP16 mobile present): %.0fx%.0f -> %ux%u (sharpness %.2f stops%s, color=%d)",
-            cw, ch, out_w, out_h, fsr_sharpness(), prehud_ran ? ", pre-HUD active" : "", cprof);
-        g.fsr_logged = true;
-    } else if (fsr_on() && g.rcas != VK_NULL_HANDLE && !g.fsr_logged) {
-        log("nvn/vk: FSR 1 present 1:1 native (%.0fx%.0f -> %ux%u%s)",
-            cw, ch, out_w, out_h, prehud_ran ? "; 3D upscaled pre-HUD" : "");
-        g.fsr_logged = true;
-    }
-    if (!g.enhance_logged && (use_fxaa || use_cas || cprof > 0)) {
-        log("nvn/vk: present enhance active (fxaa=%d, cas5=%d [%.2f], color=%d)",
-            int(use_fxaa), int(use_cas), p.post[0], cprof);
-        g.enhance_logged = true;
+    if (!external) {
+        if (use_sgsr && !g.fsr_logged) {
+            log("nvn/vk: SGSR v1 (FP16 present): %.0fx%.0f -> %ux%u (gain %.2f%s, color=%d)",
+                cw, ch, out_w, out_h, p.off[2], prehud_ran ? ", pre-HUD active" : "", cprof);
+            g.fsr_logged = true;
+        } else if (sgsr_on() && !g.fsr_logged) {
+            log("nvn/vk: SGSR v1 present 1:1 native (%.0fx%.0f -> %ux%u%s)",
+                cw, ch, out_w, out_h, prehud_ran ? "; 3D upscaled pre-HUD" : "");
+            g.fsr_logged = true;
+        } else if (use_fsr && !g.fsr_logged) {
+            log("nvn/vk: FSR 1 (FP16 mobile present): %.0fx%.0f -> %ux%u (sharpness %.2f stops%s, color=%d)",
+                cw, ch, out_w, out_h, fsr_sharpness(), prehud_ran ? ", pre-HUD active" : "", cprof);
+            g.fsr_logged = true;
+        } else if (fsr_on() && g.rcas != VK_NULL_HANDLE && !g.fsr_logged) {
+            log("nvn/vk: FSR 1 present 1:1 native (%.0fx%.0f -> %ux%u%s)",
+                cw, ch, out_w, out_h, prehud_ran ? "; 3D upscaled pre-HUD" : "");
+            g.fsr_logged = true;
+        }
+        if (!g.enhance_logged && (use_fxaa || use_cas || cprof > 0)) {
+            log("nvn/vk: present enhance active (fxaa=%d, cas5=%d [%.2f], color=%d)",
+                int(use_fxaa), int(use_cas), p.post[0], cprof);
+            g.enhance_logged = true;
+        }
     }
 
     VkPipeline active_pipe = use_sgsr ? g.sgsr : (use_fsr ? g.rcas : (use_fxaa ? g.fxaa : (use_cas ? g.cas : g.pipeline)));
+
+    // Snapshot HUD & toast metadata safely (lsfg-pacer reads on its own thread while overlays tick on replay thread).
+    bool hud_visible = false;
+    HudPos hud_pos = HudPos::TL;
+    HudSize hud_size = HudSize::Medium;
+    VkImageView hud_view = VK_NULL_HANDLE;
+    uint32_t hud_cw = 0, hud_ch = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_overlay_snap_mtx);
+        hud_visible = (g_hud.mode != HudMode::Off || g_hud.fg_stats) && g_hud.has_texture && g.hud &&
+                      g_hud.img.view && g_hud.content_w > 1 && g_hud.content_h > 1;
+        hud_pos = g_hud.pos;
+        hud_size = g_hud.size;
+        hud_view = g_hud.img.view;
+        hud_cw = g_hud.content_w;
+        hud_ch = g_hud.content_h;
+    }
 
     VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rb.renderPass = g.render_pass, rb.framebuffer = g.framebuffers[index], rb.renderArea = {{0, 0}, g.extent};
@@ -1719,15 +1873,23 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.overlay);
         p_vkCmdDraw(cb, 4, uint32_t(count), 0, 0);
     }
-    if (g_hud.mode != HudMode::Off && g_hud.has_texture && g.hud && g_hud.img.view && g_hud.content_w > 1 && g_hud.content_h > 1) {
-        VkDescriptorSet hud_set = get_present_set(g_hud.img.view, ubo.buffer);
+    if (hud_visible) {
+        VkDescriptorSet hud_set = VK_NULL_HANDLE;
+        if (external) {
+            if (ext_set_hud) {
+                write_external_present_set(ext_set_hud, hud_view, ubo_buf);
+                hud_set = ext_set_hud;
+            }
+        } else {
+            hud_set = get_present_set(hud_view, ubo_buf);
+        }
         if (hud_set) {
-            const float ref_h = g_hud.size == HudSize::Small   ? 0.026f
-                                : g_hud.size == HudSize::Large ? 0.044f
-                                                               : 0.034f;
+            const float ref_h = hud_size == HudSize::Small   ? 0.026f
+                                : hud_size == HudSize::Large ? 0.044f
+                                                             : 0.034f;
             const float px_per_tex = (ref_h * th) / 30.0f;
-            float qw = (float(g_hud.content_w) * px_per_tex) / tw;
-            float qh = (float(g_hud.content_h) * px_per_tex) / th;
+            float qw = (float(hud_cw) * px_per_tex) / tw;
+            float qh = (float(hud_ch) * px_per_tex) / th;
             if (qw > 0.92f) {
                 const float s = 0.92f / qw;
                 qw *= s;
@@ -1735,16 +1897,16 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
             }
             const float mx = 0.035f, my = 0.028f;
             float qx = mx, qy = my;
-            if (g_hud.pos == HudPos::TC || g_hud.pos == HudPos::BC) qx = 0.5f - qw * 0.5f;
-            else if (g_hud.pos == HudPos::TR || g_hud.pos == HudPos::BR) qx = 1.0f - mx - qw;
-            if (g_hud.pos == HudPos::BL || g_hud.pos == HudPos::BC || g_hud.pos == HudPos::BR) qy = 1.0f - my - qh;
+            if (hud_pos == HudPos::TC || hud_pos == HudPos::BC) qx = 0.5f - qw * 0.5f;
+            else if (hud_pos == HudPos::TR || hud_pos == HudPos::BR) qx = 1.0f - mx - qw;
+            if (hud_pos == HudPos::BL || hud_pos == HudPos::BC || hud_pos == HudPos::BR) qy = 1.0f - my - qh;
 
             Push hp = p;
             hp.box[0] = qx, hp.box[1] = qy, hp.box[2] = qw, hp.box[3] = qh;
             hp.crop[0] = 0.5f / float(kHudTexW);
             hp.crop[1] = 0.5f / float(kHudTexH);
-            hp.crop[2] = float(g_hud.content_w - 1u) / float(kHudTexW);
-            hp.crop[3] = float(g_hud.content_h - 1u) / float(kHudTexH);
+            hp.crop[2] = float(hud_cw - 1u) / float(kHudTexW);
+            hp.crop[3] = float(hud_ch - 1u) / float(kHudTexH);
 
             p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.hud);
             p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &hud_set, 1, &dyn_off);
@@ -1753,7 +1915,15 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
         }
     }
     if (g_toast_showing && g_toast.has_texture && g.hud && g_toast.img.view && g_toast.content_w > 1 && g_toast.content_h > 1) {
-        VkDescriptorSet toast_set = get_present_set(g_toast.img.view, ubo.buffer);
+        VkDescriptorSet toast_set = VK_NULL_HANDLE;
+        if (external) {
+            if (ext_set_toast) {
+                write_external_present_set(ext_set_toast, g_toast.img.view, ubo_buf);
+                toast_set = ext_set_toast;
+            }
+        } else {
+            toast_set = get_present_set(g_toast.img.view, ubo_buf);
+        }
         if (toast_set) {
             const float target_h = g_toast.size == ToastSize::Small   ? 0.072f
                                  : g_toast.size == ToastSize::Large   ? 0.106f
@@ -1766,23 +1936,23 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
                 qw *= s;
                 qh *= s;
             }
-            const bool hud_on = (g_hud.mode != HudMode::Off);
+            const bool hud_on = hud_visible;
             const float slide = toast_slide_factor();
             float qx = 0.5f - qw * 0.5f;
             float qy = 0.0f;
             if (g_toast.pos == ToastPos::TL) {
                 qx = 0.032f;
-                const float target_y = (hud_on && g_hud.pos == HudPos::TL) ? 0.095f : 0.028f;
+                const float target_y = (hud_on && hud_pos == HudPos::TL) ? 0.115f : 0.028f;
                 qy = -qh + (target_y + qh) * slide;
             } else if (g_toast.pos == ToastPos::TR) {
                 qx = 1.0f - 0.032f - qw;
-                const float target_y = (hud_on && g_hud.pos == HudPos::TR) ? 0.095f : 0.028f;
+                const float target_y = (hud_on && hud_pos == HudPos::TR) ? 0.115f : 0.028f;
                 qy = -qh + (target_y + qh) * slide;
             } else if (g_toast.pos == ToastPos::BC) {
-                const float target_y = (hud_on && g_hud.pos == HudPos::BC) ? (1.0f - 0.095f - qh) : (1.0f - 0.030f - qh);
+                const float target_y = (hud_on && hud_pos == HudPos::BC) ? (1.0f - 0.115f - qh) : (1.0f - 0.030f - qh);
                 qy = 1.0f - (1.0f - target_y) * slide;
             } else {
-                const float target_y = (hud_on && g_hud.pos == HudPos::TC) ? 0.095f : 0.028f;
+                const float target_y = (hud_on && hud_pos == HudPos::TC) ? 0.115f : 0.028f;
                 qy = -qh + (target_y + qh) * slide;
             }
 
@@ -1801,6 +1971,18 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     }
     p_vkCmdEndRenderPass(cb);
     return true;
+}
+
+bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop, uint32_t index) {
+    return present_pass_record_core(cb, src, crop, index, false, VK_NULL_HANDLE, nullptr, 0, VK_NULL_HANDLE,
+                                    VK_NULL_HANDLE, VK_NULL_HANDLE);
+}
+
+bool present_pass_record_external(VkCommandBuffer cb, GpuImage& src, const int32_t* crop, uint32_t index,
+                                  VkBuffer ubo_buf, uint8_t* ubo_ptr, uint32_t ubo_off,
+                                  VkDescriptorSet set_src, VkDescriptorSet set_hud, VkDescriptorSet set_toast) {
+    return present_pass_record_core(cb, src, crop, index, true, ubo_buf, ubo_ptr, ubo_off, set_src, set_hud,
+                                    set_toast);
 }
 
 void request_screenshot(int delay_frames) {

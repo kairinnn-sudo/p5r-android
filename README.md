@@ -24,6 +24,7 @@ Persona 5 Royal is (C) ATLUS / (C) SEGA. This is an unofficial fan project, not 
 - **One compact shader file**: An internal shader optimizer shrinks compiled shaders by about 30%. The app packs all ~29,500 shader files into one `shaders.pak` file to speed up area loads.
 - **Pre-HUD 3D upscaling & 12 Color Profiles**: Scale 3D graphics from `360p` to `1080p` (or use Adaptive DRS) while keeping 2D menus, text, and portraits razor-sharp at native `720p` or `1080p`. Includes pre-HUD `SGSR v1`, `FSR 1.0`, `CAS`, `FXAA`, and 12 zero-cost color profiles (`OLED`, `P5 POP`, `P4G Golden`, `P3R Reload`, `SHINKAI`, `FILM 35`, `NEON`, `NOIR`, `DUOTONE`, `TRINITRON CRT`, and more).
 - **True Hor+ ultrawide support**: Widens the 3D camera view for 20:9/21:9 screens while keeping menus framed cleanly and stretching transition bars edge to edge.
+- **LSFG-style Vulkan Frame Generation (optional, Off by default)**: GPU compute optical-flow frame interpolation (`2x` / `3x` / `4x`, `Performance` / `Balanced` / `Quality`, adaptive display refresh pacing for 60/90/120+ Hz panels, static HUD preservation, GPU scene-cut detection, and live FrameGen HUD statistics) configurable in **`PERFORMANCE -> FRAMEGEN`** and the in-game Quick Menu. See [docs/LSFG_FRAME_GENERATION.md](docs/LSFG_FRAME_GENERATION.md).
 - **Visual bug fixes**: Fixes Pause and Stats menu layering, backstreet flickering, scrambled text glyphs, Mementos/Metaverse trail color fringing, and `1080p` HUD clipping.
 
 ### Memory, Heat, Loading, and Audio

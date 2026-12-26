@@ -163,7 +163,12 @@ void debug_dump_textures(uint64_t frame) {
             si.pCommandBuffers = &cb;
             p_vkResetFences(d, 1, &fence);
             void* p = nullptr;
-            if (p_vkQueueSubmit(vk_queue(), 1, &si, fence) == VK_SUCCESS &&
+            VkResult sr = VK_SUCCESS;
+            {
+                std::lock_guard<std::mutex> qlk(vk_queue_lock());
+                sr = p_vkQueueSubmit(vk_queue(), 1, &si, fence);
+            }
+            if (sr == VK_SUCCESS &&
                 p_vkWaitForFences(d, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS &&
                 p_vkMapMemory(d, s.buffer_memory, 0, VK_WHOLE_SIZE, 0, &p) == VK_SUCCESS) {
                 char name[64];
@@ -198,7 +203,12 @@ void debug_dump_textures(uint64_t frame) {
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cb;
         p_vkResetFences(d, 1, &fence);
-        if (p_vkQueueSubmit(vk_queue(), 1, &si, fence) == VK_SUCCESS) {
+        VkResult sr = VK_SUCCESS;
+        {
+            std::lock_guard<std::mutex> qlk(vk_queue_lock());
+            sr = p_vkQueueSubmit(vk_queue(), 1, &si, fence);
+        }
+        if (sr == VK_SUCCESS) {
             p_vkWaitForFences(d, 1, &fence, VK_TRUE, UINT64_MAX);
             write_ppm(s, w, h, frame, texture);
         }
@@ -708,7 +718,12 @@ bool read_image(GpuImage& img, std::vector<uint8_t>& out, VkFormat& format) {
     p_vkResetFences(d, 1, &fence);
     bool ok = false;
     void* p = nullptr;
-    if (p_vkQueueSubmit(vk_queue(), 1, &si, fence) == VK_SUCCESS &&
+    VkResult sr = VK_SUCCESS;
+    {
+        std::lock_guard<std::mutex> qlk(vk_queue_lock());
+        sr = p_vkQueueSubmit(vk_queue(), 1, &si, fence);
+    }
+    if (sr == VK_SUCCESS &&
         p_vkWaitForFences(d, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS &&
         p_vkMapMemory(d, s.buffer_memory, 0, VK_WHOLE_SIZE, 0, &p) == VK_SUCCESS) {
         out.assign(static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + bytes);

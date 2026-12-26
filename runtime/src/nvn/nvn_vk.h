@@ -92,6 +92,16 @@ inline int32_t hud_up_end(int64_t v) {
 inline float hud_scale() { return float(hud_quarters()) / 4.0f; }
 
 VkDevice vk_device();
+VkInstance vk_instance();
+void* vk_gipa();
+VkQueue vk_queue();
+uint32_t vk_queue_family();
+uint32_t vk_queue_timestamp_bits();
+std::mutex& vk_queue_lock();
+VkSwapchainKHR vk_swapchain();
+const std::vector<VkImage>& vk_swapchain_images();
+VkExtent2D vk_swapchain_extent();
+VkFormat vk_swapchain_format();
 bool vk_depth_clip_control();
 bool vk_indirect_count();  // VK_KHR_draw_indirect_count enabled (nvn_occlusion.cpp)
 bool vk_list_restart();  // VK_EXT_primitive_topology_list_restart enabled (nvn_draw.cpp)
@@ -189,6 +199,12 @@ bool present_pass_wanted();
 bool present_pass_targets(VkFormat format, const std::vector<VkImage>& images, VkExtent2D extent,
                           VkSurfaceTransformFlagBitsKHR transform);
 bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop, uint32_t index);
+void present_pass_tick_overlays(VkCommandBuffer cb);
+VkDescriptorSetLayout present_pass_set_layout();
+VkSampler present_pass_sampler();
+bool present_pass_record_external(VkCommandBuffer cb, GpuImage& src, const int32_t* crop, uint32_t index,
+                                  VkBuffer ubo_buf, uint8_t* ubo_ptr, uint32_t ubo_off,
+                                  VkDescriptorSet set_src, VkDescriptorSet set_hud, VkDescriptorSet set_toast);
 void present_pass_release();  // its views of the swapchain images, before the swapchain is destroyed
 bool present_pass_failed();   // the pass could not be made: frames are blitted, upright
 GpuImage* present_pass_test_target();  // NX_PRESENT_TEST: an offscreen "display" for the pass (headless dumps)

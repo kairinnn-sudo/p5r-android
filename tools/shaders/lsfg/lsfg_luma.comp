@@ -1,0 +1,35 @@
+#version 450
+// LSFG stage 1: the source frame (full resolution, the window crop) to level 0 of its luma pyramid, at 1/2 or 1/4 of
+// the source size (pc.mode = 2 or 4). Bilinear taps at the centres of 2x2 blocks average them exactly, so a 2x step
+// costs one tap and a 4x step four. Out: (luma, local contrast, 0, 1) in an RGBA8 storage image (core Vulkan
+// guarantees storage on R8G8B8A8_UNORM; R8 / RG16F need shaderStorageImageExtendedFormats, which some phones lack).
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "lsfg_common.glsl"
+
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(set = 0, binding = 4, rgba8) uniform writeonly image2D dst;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.out_size.x || p.y >= pc.out_size.y) return;
+    vec2 src_texel = 1.0 / vec2(textureSize(src, 0));
+    vec2 centre = (vec2(p) + 0.5) * pc.inv_out;
+    float l[4];
+    if (pc.mode >= 4) {  // four 2x2 averages of the 4x4 block
+        vec2 o = src_texel;
+        l[0] = luma_of(textureLod(src, centre + vec2(-o.x, -o.y), 0.0).rgb);
+        l[1] = luma_of(textureLod(src, centre + vec2(o.x, -o.y), 0.0).rgb);
+        l[2] = luma_of(textureLod(src, centre + vec2(-o.x, o.y), 0.0).rgb);
+        l[3] = luma_of(textureLod(src, centre + vec2(o.x, o.y), 0.0).rgb);
+    } else {  // the 2x2 block's average, and its neighbourhood for the contrast term
+        vec2 o = src_texel * 0.5;
+        l[0] = luma_of(textureLod(src, centre + vec2(-o.x, -o.y), 0.0).rgb);
+        l[1] = luma_of(textureLod(src, centre + vec2(o.x, -o.y), 0.0).rgb);
+        l[2] = luma_of(textureLod(src, centre + vec2(-o.x, o.y), 0.0).rgb);
+        l[3] = luma_of(textureLod(src, centre + vec2(o.x, o.y), 0.0).rgb);
+    }
+    float mean = 0.25 * (l[0] + l[1] + l[2] + l[3]);
+    float contrast = max(max(l[0], l[1]), max(l[2], l[3])) - min(min(l[0], l[1]), min(l[2], l[3]));
+    imageStore(dst, p, vec4(mean, contrast, 0.0, 1.0));
+}

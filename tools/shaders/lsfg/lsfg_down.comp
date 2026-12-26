@@ -1,0 +1,25 @@
+#version 450
+// LSFG stage 2: one pyramid level from the one above (half its size in each direction). A 4-tap tent over the 4x4
+// neighbourhood (each tap a bilinear 2x2 average) instead of a plain 2x2 box: less aliasing at the coarse levels,
+// where the motion search starts and an aliased pattern would match at the wrong offset.
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "lsfg_common.glsl"
+
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(set = 0, binding = 4, rgba8) uniform writeonly image2D dst;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.out_size.x || p.y >= pc.out_size.y) return;
+    vec2 t = 1.0 / vec2(textureSize(src, 0));
+    vec2 c = (vec2(p) + 0.5) * pc.inv_out;
+    vec4 a = textureLod(src, c + vec2(-0.75, -0.75) * t, 0.0);
+    vec4 b = textureLod(src, c + vec2(0.75, -0.75) * t, 0.0);
+    vec4 d = textureLod(src, c + vec2(-0.75, 0.75) * t, 0.0);
+    vec4 e = textureLod(src, c + vec2(0.75, 0.75) * t, 0.0);
+    float mean = 0.25 * (a.r + b.r + d.r + e.r);
+    float contrast = max(0.25 * (a.g + b.g + d.g + e.g),
+                         max(max(a.r, b.r), max(d.r, e.r)) - min(min(a.r, b.r), min(d.r, e.r)));
+    imageStore(dst, p, vec4(mean, contrast, 0.0, 1.0));
+}
