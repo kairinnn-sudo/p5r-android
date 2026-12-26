@@ -278,12 +278,17 @@ struct PacerVk {
         desc_layout = lay;
     }
 
-    void wait_slot_fence(uint32_t slot) {
-        if (!ready || !fence_in_flight[slot]) return;
+    bool wait_slot_fence(uint32_t slot) {
+        if (!ready || !fence_in_flight[slot]) return true;
         VkDevice d = vk_device();
-        if (!d) return;
-        p_vkWaitForFences(d, 1, &fences[slot], VK_TRUE, 500'000'000ull);
-        fence_in_flight[slot] = false;
+        if (!d) return false;
+        VkResult r = p_vkWaitForFences(d, 1, &fences[slot], VK_TRUE, 2'000'000'000ull);
+        if (r == VK_SUCCESS) {
+            fence_in_flight[slot] = false;
+            return true;
+        }
+        log("lsfg: pacer wait_slot_fence(%u) failed/timed out (%d)", slot, int(r));
+        return false;
     }
 
     void wait_all_fences() {
@@ -458,7 +463,14 @@ void pacer_thread_fn() {
         } else {
             slot = g_pacer.vk.next_slot % kPacerSlots;
             g_pacer.vk.next_slot++;
-            g_pacer.vk.wait_slot_fence(slot);
+            if (!g_pacer.vk.wait_slot_fence(slot)) {
+                consecutive_errors++;
+                if (consecutive_errors >= 6) {
+                    log("lsfg: pacer fence stalled repeatedly; falling back to native present");
+                    g_pacer.failed.store(true, std::memory_order_release);
+                }
+                continue;
+            }
             VkResult ar = p_vkAcquireNextImageKHR(d, sc, 100'000'000ull, g_pacer.vk.acquired[slot], VK_NULL_HANDLE,
                                                   &sc_index);
             if (ar == VK_TIMEOUT || ar == VK_NOT_READY) {
@@ -888,7 +900,14 @@ void lsfg_begin_frame() {
     uint32_t prev_scheduled = 0;
     uint32_t prev_dropped = 0;
     {
-        std::lock_guard<std::mutex> lk(g_pacer.mtx);
+        std::unique_lock<std::mutex> lk(g_pacer.mtx);
+        // Gentle display backpressure: if lsfg-pacer is actively presenting frame 0 of the previous batch,
+        // wait briefly so the GPU queue does not pile up multiple unpresented frames on slower mobile GPUs.
+        if (g_pacer.running && g_pacer.batch.valid && g_pacer.next_index == 0 && g_pacer.in_present_step) {
+            g_pacer.cv.wait_for(lk, std::chrono::milliseconds(25), [] {
+                return g_pacer.stop || g_pacer.paused || !g_pacer.in_present_step || g_pacer.next_index > 0;
+            });
+        }
         if (g_pacer.batch.valid) {
             prev_scheduled = g_pacer.batch.frame_count;
             if (g_pacer.next_index < g_pacer.batch.frame_count) {

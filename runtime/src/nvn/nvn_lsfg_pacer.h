@@ -87,9 +87,9 @@ public:
         const double drop_ratio = win_scheduled_ >= 8 ? double(win_dropped_) / double(win_scheduled_) : 0.0;
         const double gpu_budget_ratio = (gpu_ms > 0.0) ? (gpu_ms / period_ms) : 0.0;
         const bool overloaded =
-            (cfg.adaptive && (gpu_budget_ratio > 0.42 || drop_ratio > 0.25)) ||
-            (!cfg.adaptive && (gpu_budget_ratio > 0.78 || drop_ratio > 0.55));
-        const bool clean = (gpu_budget_ratio < 0.24 && drop_ratio < 0.06);
+            (cfg.adaptive && (gpu_budget_ratio > 0.42 || gpu_ms > 15.0 || drop_ratio > 0.25)) ||
+            (!cfg.adaptive && (gpu_budget_ratio > 0.78 || gpu_ms > 24.0 || drop_ratio > 0.55));
+        const bool clean = (gpu_budget_ratio < 0.24 && gpu_ms < 10.0 && drop_ratio < 0.06);
 
         if (overloaded) {
             clean_start_ns_ = 0;
@@ -101,7 +101,7 @@ public:
                 overload_streak_ = 0;
                 overload_start_ns_ = 0;
                 win_scheduled_ = win_dropped_ = 0;
-                cooldown_until_ns_ = now_ns + 2'500'000'000ull;
+                cooldown_until_ns_ = now_ns + 4'000'000'000ull;
             }
         } else {
             overload_streak_ = 0;
@@ -111,7 +111,7 @@ public:
                 if (now_ns >= clean_start_ns_ + 4'000'000'000ull) {
                     stability_cap_++;
                     clean_start_ns_ = 0;
-                    cooldown_until_ns_ = now_ns + 1'500'000'000ull;
+                    cooldown_until_ns_ = now_ns + 2'000'000'000ull;
                 }
             } else {
                 clean_start_ns_ = 0;

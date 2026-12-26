@@ -596,8 +596,9 @@ int main(int argc, char** argv) {
         const double p_fg = compute_psnr(outs[0], gt, W, H, bx, by, W - bx, H - by);
         const double p_dup = compute_psnr(f0, gt, W, H, bx, by, W - bx, H - by);
         const double p_lin = compute_psnr(linear_blend(f0, f1, 0.5f), gt, W, H, bx, by, W - bx, H - by);
-        std::printf("  [TEST] Camera pan 2x (a=0.5): LSFG=%.2f dB vs Blend=%.2f dB vs Dup=%.2f dB (+%.2f dB gain)\n",
-                    p_fg, p_lin, p_dup, p_fg - std::max(p_lin, p_dup));
+        std::printf("  [TEST] Camera pan 2x (a=0.5): LSFG=%.2f dB vs Blend=%.2f dB vs Dup=%.2f dB (+%.2f dB gain) [cut=%.0f cost=%.3f flow=(%.2f,%.2f)]\n",
+                    p_fg, p_lin, p_dup, p_fg - std::max(p_lin, p_dup), scene.scene_cut, scene.mean_cost,
+                    scene.global_flow_x, scene.global_flow_y);
         expect(p_fg > p_lin + 8.0 && p_fg > p_dup + 10.0, "2x optical flow must strongly outperform blend & dup");
 
         // 3x (alpha = 1/3, 2/3)

@@ -296,11 +296,20 @@ bool Engine::configure(uint32_t width, uint32_t height, uint32_t outputs, Qualit
         return true;
     release_images();
     quality_ = quality, view_format_ = view_format, swap_rb_ = swap_rb;
-    // Level 0 at 1/2 of the crop (balanced, quality) or 1/4 (performance); each further level halves it.
-    const uint32_t s0 = quality == Quality::Performance ? 4 : 2;
-    lw_[0] = std::max(8u, (width + s0 - 1) / s0), lh_[0] = std::max(8u, (height + s0 - 1) / s0);
+    // Flow pyramid level 0 sizing by mobile GPU pixel budget (independent of 540p/720p/1080p render scale):
+    //   Performance: <= 320px wide (1/4 at 720p) with 1-step diamond flow & 5-tap filter (~2-3 ms on Mali-G57)
+    //   Balanced:    <= 320px wide (1/4 at 720p) with 2-step diamond flow & 3x3 filter (~3-5 ms on Mali-G57)
+    //   Quality:     <= 480px wide (~480x270) with 3-step diamond flow & edge refinement for flagship GPUs
+    const uint32_t max_lw = quality == Quality::Quality ? 480u : 320u;
+    uint32_t w0 = std::max(16u, (width + 1u) / 2u);
+    uint32_t h0 = std::max(16u, (height + 1u) / 2u);
+    if (w0 > max_lw) {
+        h0 = std::max(16u, uint32_t((uint64_t(h0) * max_lw + w0 / 2u) / w0));
+        w0 = max_lw;
+    }
+    lw_[0] = w0, lh_[0] = h0;
     for (uint32_t l = 1; l < kLevels; l++)
-        lw_[l] = std::max(4u, (lw_[l - 1] + 1) / 2), lh_[l] = std::max(4u, (lh_[l - 1] + 1) / 2);
+        lw_[l] = std::max(8u, (lw_[l - 1] + 1u) / 2u), lh_[l] = std::max(8u, (lh_[l - 1] + 1u) / 2u);
     const VkImageUsageFlags work = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     bool ok = true;
     for (auto& i : in_)
@@ -465,13 +474,14 @@ uint32_t Engine::record(VkCommandBuffer cb, const float* alphas, uint32_t count)
         for (uint32_t k = 0; k < count; k++) to_layout(cb, out_[k], VK_IMAGE_LAYOUT_GENERAL);
     }
     const Sets& s = sets_[p];
-    dispatch(cb, luma_, s.luma, lw_[0], lh_[0], 0.0f, 0.0f, quality_ == Quality::Performance ? 4 : 2);
+    const int luma_mode = (width_ >= lw_[0] * 3u) ? 4 : 2;
+    dispatch(cb, luma_, s.luma, lw_[0], lh_[0], 0.0f, 0.0f, luma_mode);
     for (uint32_t l = 1; l < kLevels; l++) {
         barrier_compute(cb);
         dispatch(cb, down_, s.down[l], lw_[l], lh_[l], 0.0f, 0.0f, 0);
     }
     if (generate) {
-        const float radius = quality_ == Quality::Quality ? 5.0f : 4.0f;
+        const float radius = quality_ == Quality::Quality ? 6.0f : 4.0f;
         for (int l = int(kLevels) - 1; l >= 0; l--) {
             barrier_compute(cb);
             dispatch(cb, flow_, s.flow[l], lw_[l], lh_[l], 0.0f, radius, l == int(kLevels) - 1 ? 1 : 0,

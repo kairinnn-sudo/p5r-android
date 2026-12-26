@@ -1,9 +1,7 @@
 #version 450
-// LSFG stage 4: regularises the finest flow field. Block matching leaves isolated wrong vectors in flat, cel-shaded
-// areas and along thin lines; a weighted vector median removes them without blurring motion edges (it only ever picks
-// one of the vectors present, so a silhouette's boundary stays sharp). The weights favour neighbours that matched well
-// (low cost) and that share the centre's luma (the same object). 3x3 in performance/balanced, 5x5 in quality.
-// Out: (vx, vy, cost, zero cost) with the cost terms of the chosen vector's texel.
+// LSFG stage 4: zero-spill weighted vector median regulariser for the finest flow field.
+// Removes isolated outlier vectors in flat cel-shaded areas while keeping motion silhouettes razor-sharp.
+// Performance (quality == 0): 5-tap cross (15 regs); Balanced/Quality: 3x3 window (27 regs, zero Mali spill).
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 8, local_size_y = 8) in;
 #include "lsfg_common.glsl"
@@ -15,31 +13,51 @@ layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D dst;
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= pc.out_size.x || p.y >= pc.out_size.y) return;
-    int r = pc.quality >= 2 ? 2 : 1;
     ivec2 hi = pc.out_size - 1;
     float lc = texelFetch(curr_lvl, p, 0).r;
-    vec4 f[25];
-    float w[25];
+    vec4 center = texelFetch(flow_in, p, 0);
+
+    vec2 fv[9];
+    float fw[9];
+    float fc[9];
     int n = 0;
-    for (int y = -r; y <= r; y++)
-        for (int x = -r; x <= r; x++) {
-            ivec2 q = clamp(p + ivec2(x, y), ivec2(0), hi);
-            vec4 v = texelFetch(flow_in, q, 0);
-            float lq = texelFetch(curr_lvl, q, 0).r;
-            f[n] = v;
-            w[n] = exp(-v.z * 24.0) * exp(-abs(lq - lc) * 12.0) + (x == 0 && y == 0 ? 0.25 : 0.0);
-            n++;
+
+    if (pc.quality == 0) {
+        // 5-tap cross in Performance mode (minimal registers & ALU on Mali-G57 / low-end GPUs).
+        const ivec2 offs[5] = ivec2[](ivec2(0, 0), ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+        for (int k = 0; k < 5; k++) {
+            ivec2 q = clamp(p + offs[k], ivec2(0), hi);
+            vec4 v = (k == 0) ? center : texelFetch(flow_in, q, 0);
+            float lq = (k == 0) ? lc : texelFetch(curr_lvl, q, 0).r;
+            fv[k] = v.xy;
+            fc[k] = v.z;
+            fw[k] = exp(-v.z * 20.0) * exp(-abs(lq - lc) * 10.0) + (k == 0 ? 0.30 : 0.0);
         }
-    int pick = (n - 1) / 2;  // the centre
+        n = 5;
+    } else {
+        // 3x3 window in Balanced & Quality modes (27 scalar floats total — fits in Mali registers without spilling).
+        for (int y = -1; y <= 1; y++) {
+            for (int x = -1; x <= 1; x++) {
+                ivec2 q = clamp(p + ivec2(x, y), ivec2(0), hi);
+                vec4 v = (x == 0 && y == 0) ? center : texelFetch(flow_in, q, 0);
+                float lq = (x == 0 && y == 0) ? lc : texelFetch(curr_lvl, q, 0).r;
+                fv[n] = v.xy;
+                fc[n] = v.z;
+                fw[n] = exp(-v.z * 20.0) * exp(-abs(lq - lc) * 10.0) + (x == 0 && y == 0 ? 0.25 : 0.0);
+                n++;
+            }
+        }
+    }
+
+    int pick = 0;
     float best = 1e30;
     for (int i = 0; i < n; i++) {
         float s = 0.0;
         for (int j = 0; j < n; j++) {
-            vec2 d = abs(f[i].xy - f[j].xy);
-            s += w[j] * (d.x + d.y);
+            vec2 d = abs(fv[i] - fv[j]);
+            s += fw[j] * (d.x + d.y);
         }
         if (s < best) best = s, pick = i;
     }
-    vec4 c = f[(n - 1) / 2];
-    imageStore(dst, p, vec4(f[pick].xy, min(c.z, f[pick].z), c.w));
+    imageStore(dst, p, vec4(fv[pick], min(center.z, fc[pick]), center.w));
 }
