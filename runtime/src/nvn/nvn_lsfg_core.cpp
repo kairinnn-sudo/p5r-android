@@ -12,10 +12,10 @@ namespace {
 #include "nvn_lsfg_spirv.inc"
 
 // Tuning shared by every quality level (see the shaders for what each means).
-constexpr float kMotionPenalty = 0.004f;  // flow: cost per texel away from the predicted vector
+constexpr float kMotionPenalty = 0.008f;  // flow: spatial smoothness prior for cel-shaded anime scenes
 constexpr float kCutResidual = 0.10f;     // scene: mean compensated residual of a cut
 constexpr float kCutLumaJump = 0.18f;     // scene: mean luma jump of a flash / fade
-constexpr float kOcclusionTau = 0.06f;    // synthesis: disagreement where disocclusion handling starts
+constexpr float kOcclusionTau = 0.05f;    // synthesis: disagreement where disocclusion handling starts
 
 struct Push {
     int32_t out_size[2];

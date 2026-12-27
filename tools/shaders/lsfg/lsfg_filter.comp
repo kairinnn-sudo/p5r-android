@@ -1,7 +1,10 @@
 #version 450
-// LSFG stage 4: zero-spill weighted vector median regulariser for the finest flow field.
-// Removes isolated outlier vectors in flat cel-shaded areas while keeping motion silhouettes razor-sharp.
-// Performance (quality == 0): 5-tap cross (15 regs); Balanced/Quality: 3x3 window (27 regs, zero Mali spill).
+// LSFG stage 4: zero-spill weighted vector median + bilateral polish + spatial/bidirectional artifact-risk map.
+//
+// In addition to removing outlier vectors, this stage measures:
+//   1. Spatial flow spread across the neighborhood (catches noisy blocks on flat anime shading & silhouettes).
+//   2. Bidirectional flow consistency along +-0.5*v (catches disocclusion halos around characters & NPCs).
+// Out (RGBA16F): (vx, vy, artifact_risk [0..1], zero_cost).
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 8, local_size_y = 8) in;
 #include "lsfg_common.glsl"
@@ -23,7 +26,6 @@ void main() {
     int n = 0;
 
     if (pc.quality == 0) {
-        // 5-tap cross in Performance mode (minimal registers & ALU on Mali-G57 / low-end GPUs).
         const ivec2 offs[5] = ivec2[](ivec2(0, 0), ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
         for (int k = 0; k < 5; k++) {
             ivec2 q = clamp(p + offs[k], ivec2(0), hi);
@@ -35,7 +37,6 @@ void main() {
         }
         n = 5;
     } else {
-        // 3x3 window in Balanced & Quality modes (27 scalar floats total — fits in Mali registers without spilling).
         for (int y = -1; y <= 1; y++) {
             for (int x = -1; x <= 1; x++) {
                 ivec2 q = clamp(p + ivec2(x, y), ivec2(0), hi);
@@ -49,6 +50,7 @@ void main() {
         }
     }
 
+    // 1. Weighted vector median (rejects isolated wrong vectors cleanly).
     int pick = 0;
     float best = 1e30;
     for (int i = 0; i < n; i++) {
@@ -59,5 +61,38 @@ void main() {
         }
         if (s < best) best = s, pick = i;
     }
-    imageStore(dst, p, vec4(fv[pick], min(center.z, fc[pick]), center.w));
+    vec2 v_med = fv[pick];
+
+    // 2. Bilateral polish over agreeing neighbors (smooths quantized block steps on cel-shaded art without blurring edges).
+    vec2 v_sum = vec2(0.0);
+    float w_sum = 0.0;
+    float spread_sum = 0.0;
+    float total_w = 0.0;
+    for (int j = 0; j < n; j++) {
+        vec2 d = abs(fv[j] - v_med);
+        float dist = d.x + d.y;
+        spread_sum += fw[j] * dist;
+        total_w += fw[j];
+        float agree = exp(-dist * 1.5) * fw[j];
+        v_sum += fv[j] * agree;
+        w_sum += agree;
+    }
+    vec2 v_out = w_sum > 1e-4 ? mix(v_med, v_sum / w_sum, 0.45) : v_med;
+    float spread = total_w > 1e-4 ? (spread_sum / total_w) : 0.0;
+
+    // 3. Bidirectional spatial consistency along +-0.5*v_out (detects character silhouettes & disocclusion halos).
+    vec2 uv = (vec2(p) + 0.5) * pc.inv_out;
+    vec2 step_uv = 0.5 * v_out * pc.inv_out;
+    vec2 uv_b = uv - step_uv;
+    vec2 uv_f = uv + step_uv;
+    bool in_b = all(greaterThanEqual(uv_b, vec2(0.0))) && all(lessThanEqual(uv_b, vec2(1.0)));
+    bool in_f = all(greaterThanEqual(uv_f, vec2(0.0))) && all(lessThanEqual(uv_f, vec2(1.0)));
+    float bidir_err = 0.0;
+    if (in_b) bidir_err += length(textureLod(flow_in, uv_b, 0.0).xy - v_out);
+    if (in_f) bidir_err += length(textureLod(flow_in, uv_f, 0.0).xy - v_out);
+    float norm_bidir = bidir_err / (1.0 + 0.15 * length(v_out));
+
+    float match_cost = min(center.z, fc[pick]);
+    float artifact_risk = clamp(max(match_cost * 3.5, max(spread * 0.15, norm_bidir * 0.10)), 0.0, 1.0);
+    imageStore(dst, p, vec4(v_out, artifact_risk, center.w));
 }

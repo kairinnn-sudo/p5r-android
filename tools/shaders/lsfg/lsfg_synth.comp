@@ -1,14 +1,12 @@
 #version 450
-// LSFG stage 6: glitch-proof, mobile-optimized motion-compensated frame synthesis.
+// LSFG stage 6: clean, HUD-proof, halo-suppressed motion-compensated frame synthesis.
 //
-// Key improvements for ARM Mali / Adreno stability and visual quality:
-//  * Fast early-out for static / HUD / menu pixels (only 2 texture fetches total).
-//  * Coherent candidate selection (forward-projected flow v1, center flow v0, and zero motion) without noisy
-//    8-neighbor single-pixel RGB matching that caused confetti/tearing glitches on cel-shaded art.
-//  * Clean unwarped disocclusion & bad-flow fallback: whenever bidirectional agreement fails (occlusions,
-//    extreme camera whips, battle flashes, or outlier vectors), blend smoothly to the CLEAN UNWARPED frame
-//    instead of outputting a wrongly warped pixel!
-//  * Scene cut (GPU scene buffer): holds the previous frame cleanly with zero morphing.
+// Designed specifically for real anime/cel-shaded games (Persona 5 Royal):
+//  * Strict static pixel / HUD / UI immunity: if |prev0 - curr0| < 0.015, NEVER warp (zero text/UI shimmer).
+//  * Zero noisy single-pixel neighbor-hopping (eliminates salt-and-pepper/tearing artifacts).
+//  * Dual confidence gating: combines lsfg_filter's spatial/bidirectional artifact_risk (f0.z) with strict
+//    bidirectional RGB agreement so occlusions around Joker/NPCs fall back cleanly to unwarped pixels.
+//  * Scene cut (GPU scene buffer): holds previous frame cleanly with zero morphing.
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 8, local_size_y = 8) in;
 #include "lsfg_common.glsl"
@@ -55,23 +53,29 @@ void main() {
     vec3 curr0 = textureLod(curr_frame, g_uv, 0.0).rgb;
     float zero_err = rgb_err(prev0, curr0);
 
+    // Rule 1: 100% immunity for static HUD, menus, text, borders, and unchanged surfaces (only 2 fetches!).
+    if (zero_err < 0.015) {
+        imageStore(dst, p, vec4(mix(prev0, curr0, g_alpha), 1.0));
+        return;
+    }
+
     vec2 fsize = vec2(textureSize(flow, 0));
     vec2 to_uv = 1.0 / fsize;
     vec4 f0 = textureLod(flow, g_uv, 0.0);
     vec2 v0 = f0.xy * to_uv;
 
-    // Fast early-out only when pixel is genuinely static (HUD, menus, idle sky) — never on moving gradients.
-    bool static_here = (f0.w <= f0.z * 1.08 + 0.003);
-    if ((dot(f0.xy, f0.xy) < 0.02 && zero_err < 0.025) || (static_here && zero_err < 0.008)) {
-        imageStore(dst, p, vec4(mix(prev0, curr0, g_alpha), 1.0));
+    if (dot(f0.xy, f0.xy) < 0.025) {
+        vec3 unwarped = zero_err < 0.07 ? mix(prev0, curr0, g_alpha) : (g_alpha < 0.5 ? prev0 : curr0);
+        imageStore(dst, p, vec4(unwarped, 1.0));
         return;
     }
 
     // Forward-project along v0 to locate the moving object at temporal position alpha.
-    vec4 f1 = textureLod(flow, g_uv + (0.5 - g_alpha) * v0, 0.0);
+    vec4 f1 = (abs(0.5 - g_alpha) > 0.01) ? textureLod(flow, g_uv + (0.5 - g_alpha) * v0, 0.0) : f0;
     vec2 v1 = f1.xy * to_uv;
+    float risk = max(f0.z, f1.z);
 
-    // Reject absurd outlier vectors (>12% of screen width in a single frame) to prevent screen-wide tearing.
+    // Clamp extreme outlier vectors (>12% of screen width) to prevent screen-wide tearing.
     if (dot(v1, v1) > 0.015) v1 = v0;
     if (dot(v0, v0) > 0.015) v0 = vec2(0.0);
 
@@ -79,51 +83,28 @@ void main() {
     float best_err;
     vec2 best_in;
     sample_pair(v1, best_a, best_b, best_err, best_in);
-    float best_score = best_err;
 
-    // In Balanced/Quality, if forward-projected vector differs noticeably from center flow, test v0 too.
-    if (pc.quality >= 1) {
+    // If forward-projected vector differs from center flow (3x/4x non-midpoint alpha), compare against v0.
+    if (abs(0.5 - g_alpha) > 0.01) {
         vec2 dv = f1.xy - f0.xy;
         if (dot(dv, dv) > 0.12) {
             vec3 a, b;
             float err;
             vec2 in_ab;
             sample_pair(v0, a, b, err, in_ab);
-            if (err + 0.003 < best_score) {
-                best_score = err + 0.003;
+            if (err + 0.003 < best_err) {
                 best_err = err;
                 best_a = a;
                 best_b = b;
                 best_in = in_ab;
+                risk = f0.z;
             }
         }
     }
 
-    // In Quality mode on disagreeing motion edges, check 2 horizontal flow neighbors for crisp object silhouettes.
-    if (pc.quality >= 2 && best_err > pc.p0 * 0.75) {
-        ivec2 fp = ivec2(g_uv * fsize);
-        ivec2 hi = ivec2(fsize) - 1;
-        const ivec2 offs[2] = ivec2[](ivec2(-1, 0), ivec2(1, 0));
-        for (int k = 0; k < 2; k++) {
-            vec2 vn = texelFetch(flow, clamp(fp + offs[k], ivec2(0), hi), 0).xy * to_uv;
-            if (dot(vn, vn) > 0.015) continue;
-            vec3 a, b;
-            float err;
-            vec2 in_ab;
-            sample_pair(vn, a, b, err, in_ab);
-            if (err + 0.012 < best_score) {
-                best_score = err + 0.012;
-                best_err = err;
-                best_a = a;
-                best_b = b;
-                best_in = in_ab;
-            }
-        }
-    }
-
-    // If zero motion already agrees better than warped motion, keep the pixel unwarped (protects HUD & text).
-    if (zero_err + (static_here ? -0.003 : 0.015) < best_score) {
-        vec3 unwarped = zero_err < 0.08 ? mix(prev0, curr0, g_alpha) : (g_alpha < 0.5 ? prev0 : curr0);
+    // Never warp if zero motion already matches better than the motion-compensated pair.
+    if (zero_err <= best_err + 0.004) {
+        vec3 unwarped = zero_err < 0.07 ? mix(prev0, curr0, g_alpha) : (g_alpha < 0.5 ? prev0 : curr0);
         imageStore(dst, p, vec4(unwarped, 1.0));
         return;
     }
@@ -134,11 +115,12 @@ void main() {
     if (best_in.y < 0.5 && best_in.x > 0.5) w = 0.0;
     vec3 warped = mix(best_a, best_b, w);
 
-    // Glitch-proof disocclusion / bad-flow fallback: where bidirectional reads still disagree, fade smoothly
-    // to the CLEAN UNWARPED frame instead of outputting a wrongly warped pixel!
-    float tau = pc.p0;
-    float conf = 1.0 - smoothstep(tau, 2.4 * tau, best_err);
-    vec3 fallback = zero_err < 0.10 ? mix(prev0, curr0, g_alpha) : (g_alpha < 0.5 ? prev0 : curr0);
-    vec3 out_rgb = mix(fallback, warped, conf);
-    imageStore(dst, p, vec4(out_rgb, 1.0));
+    // Dual confidence gating: suppress warping smoothly wherever spatial flow is inconsistent OR RGB disagrees.
+    float flow_conf = 1.0 - smoothstep(0.22, 0.58, risk);
+    float match_conf = 1.0 - smoothstep(0.035, 0.105, best_err);
+    float conf = flow_conf * match_conf;
+
+    // Ghost-free fallback: smooth blend on tiny changes, crisp temporally nearer frame on sharp disocclusions.
+    vec3 fallback = zero_err < 0.06 ? mix(prev0, curr0, g_alpha) : (g_alpha < 0.5 ? prev0 : curr0);
+    imageStore(dst, p, vec4(mix(fallback, warped, conf), 1.0));
 }

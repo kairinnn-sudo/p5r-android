@@ -42,6 +42,7 @@ struct LsfgBatch {
     VkImageView views[4] = {};
     uint64_t schedule_ns[4] = {};
     bool is_generated[4] = {};
+    float target_out_fps = 60.0f;
     bool valid = false;
 };
 

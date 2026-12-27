@@ -1,10 +1,9 @@
 #version 450
 // LSFG stage 3: mobile-optimized symmetric hierarchical optical flow (zero local arrays, zero register spilling).
 //
-// Uses scalar-register 5-tap quincunx (center + 4 corners) zero-mean SAD (10 texture fetches, 10 scalar regs,
-// ZERO local arrays -> full Mali Valhall / Adreno occupancy) covering the entire 3x3 patch in all directions.
-// Coarsest level runs an exact integer search on the tiny ~80x45 grid (never misses fast motion basins), and
-// finer levels run deduplicated coarse propagation + 4-connected diamond descent + half/quarter sub-texel fit.
+// Performance (quality == 0): scalar 5-tap quincunx ZSAD (10 fetches, 10 regs) — ultra-fast for Mali-G57 MC2.
+// Balanced / Quality (quality >= 1): unrolled scalar 9-tap 3x3 ZSAD (18 fetches, 18 regs, ZERO local arrays)
+// for crisp lock on thin anime outlines, bookshelves, and cel-shaded surfaces without blocky artifacts.
 // Out (RGBA16F): (vx, vy) in texels of this level, best cost, zero-motion cost (static HUD detection).
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -18,7 +17,7 @@ layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D dst;
 vec2 g_centre;
 vec2 g_size;
 
-// Scalar 5-tap quincunx (center + 4 corners) zero-mean SAD: 10 fetches, 10 scalar regs, ZERO Mali spill.
+// Scalar zero-mean SAD (ZERO local arrays -> full Mali Valhall / Adreno register occupancy).
 float cost_of(vec2 v) {
     vec2 pa = g_centre - 0.5 * v;
     vec2 pb = g_centre + 0.5 * v;
@@ -39,14 +38,39 @@ float cost_of(vec2 v) {
     float a4 = textureLod(prev_lvl, (pa + vec2( 1.0,  1.0)) * inv, 0.0).r;
     float b4 = textureLod(curr_lvl, (pb + vec2( 1.0,  1.0)) * inv, 0.0).r;
 
-    float ma = 0.2 * (a0 + a1 + a2 + a3 + a4);
-    float mb = 0.2 * (b0 + b1 + b2 + b3 + b4);
+    if (pc.quality == 0) {
+        float ma = 0.2 * (a0 + a1 + a2 + a3 + a4);
+        float mb = 0.2 * (b0 + b1 + b2 + b3 + b4);
+        float zsad = abs((a0 - ma) - (b0 - mb))
+                   + abs((a1 - ma) - (b1 - mb))
+                   + abs((a2 - ma) - (b2 - mb))
+                   + abs((a3 - ma) - (b3 - mb))
+                   + abs((a4 - ma) - (b4 - mb));
+        return zsad * 0.15 + abs(ma - mb) * 0.25 + outside;
+    }
+
+    // Full 3x3 unrolled scalar ZSAD in Balanced/Quality (locks cleanly on thin anime lines & dense textures).
+    float a5 = textureLod(prev_lvl, (pa + vec2(-1.0,  0.0)) * inv, 0.0).r;
+    float b5 = textureLod(curr_lvl, (pb + vec2(-1.0,  0.0)) * inv, 0.0).r;
+    float a6 = textureLod(prev_lvl, (pa + vec2( 1.0,  0.0)) * inv, 0.0).r;
+    float b6 = textureLod(curr_lvl, (pb + vec2( 1.0,  0.0)) * inv, 0.0).r;
+    float a7 = textureLod(prev_lvl, (pa + vec2( 0.0, -1.0)) * inv, 0.0).r;
+    float b7 = textureLod(curr_lvl, (pb + vec2( 0.0, -1.0)) * inv, 0.0).r;
+    float a8 = textureLod(prev_lvl, (pa + vec2( 0.0,  1.0)) * inv, 0.0).r;
+    float b8 = textureLod(curr_lvl, (pb + vec2( 0.0,  1.0)) * inv, 0.0).r;
+
+    float ma = (1.0 / 9.0) * (a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8);
+    float mb = (1.0 / 9.0) * (b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8);
     float zsad = abs((a0 - ma) - (b0 - mb))
                + abs((a1 - ma) - (b1 - mb))
                + abs((a2 - ma) - (b2 - mb))
                + abs((a3 - ma) - (b3 - mb))
-               + abs((a4 - ma) - (b4 - mb));
-    return zsad * 0.15 + abs(ma - mb) * 0.25 + outside;
+               + abs((a4 - ma) - (b4 - mb))
+               + abs((a5 - ma) - (b5 - mb))
+               + abs((a6 - ma) - (b6 - mb))
+               + abs((a7 - ma) - (b7 - mb))
+               + abs((a8 - ma) - (b8 - mb));
+    return zsad * (0.75 / 9.0) + abs(ma - mb) * 0.25 + outside;
 }
 
 void main() {
@@ -62,14 +86,14 @@ void main() {
     vec2 pred = vec2(0.0);
 
     if (pc.mode == 1) {
-        // Coarsest level (~64x36 to 80x45 = tiny pixel count): exact search over [-r, r]^2 never misses fast motion.
+        // Coarsest level (~60x34 to 80x45 = tiny pixel count): exact search over [-r, r]^2.
         int r = int(pc.p0);
         if (zero_cost > 0.002) {
             for (int y = -r; y <= r; y++) {
                 for (int x = -r; x <= r; x++) {
                     if (x == 0 && y == 0) continue;
                     vec2 v = vec2(x, y);
-                    float c = cost_of(v) + lambda * 0.25 * length(v);
+                    float c = cost_of(v) + lambda * 0.12 * length(v);
                     if (c < best_cost) best_cost = c, best = v;
                 }
             }

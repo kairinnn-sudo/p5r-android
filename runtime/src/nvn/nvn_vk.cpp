@@ -54,6 +54,7 @@ VkExtent2D g_sc_extent{};
 VkExtent2D g_sc_current{};  // the surface's currentExtent when the swapchain was made (SUBOPTIMAL: did it change?)
 VkSurfaceTransformFlagBitsKHR g_sc_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
 VkFormat g_sc_format = VK_FORMAT_B8G8R8A8_UNORM;
+VkPresentModeKHR g_sc_present_mode = VK_PRESENT_MODE_FIFO_KHR;
 VkSemaphore g_acquired = VK_NULL_HANDLE, g_rendered = VK_NULL_HANDLE;
 VkBool32 g_depth_clip_control = VK_FALSE;
 bool g_indirect_count = false;  // VK_KHR_draw_indirect_count (P5R's occlusion culling, nvn_occlusion.cpp)
@@ -786,7 +787,9 @@ bool make_swapchain() {
     std::vector<VkPresentModeKHR> modes(modes_n);
     p_vkGetPhysicalDeviceSurfacePresentModesKHR(g_physical, g_surface, &modes_n, modes.data());
     auto has = [&](VkPresentModeKHR m) { return std::find(modes.begin(), modes.end(), m) != modes.end(); };
-    if (!std::getenv("NX_FIFO")) {
+    // LSFG requires FIFO so SurfaceFlinger/WSI displays every generated intermediate frame and every real frame
+    // in strict order on consecutive VSyncs (MAILBOX silently overwrites generated frames before VSync!).
+    if (!std::getenv("NX_FIFO") && !lsfg_enabled()) {
         if (has(VK_PRESENT_MODE_MAILBOX_KHR))
             ci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
         else if (has(VK_PRESENT_MODE_FIFO_RELAXED_KHR))
@@ -795,7 +798,8 @@ bool make_swapchain() {
             ci.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
     }
     static const char* const mode_names[] = {"IMMEDIATE", "MAILBOX", "FIFO", "FIFO_RELAXED"};
-    log("nvn/vk: present mode %s (%u modes offered)", ci.presentMode <= 3 ? mode_names[ci.presentMode] : "?", modes_n);
+    log("nvn/vk: present mode %s (%u modes offered%s)", ci.presentMode <= 3 ? mode_names[ci.presentMode] : "?",
+        modes_n, lsfg_enabled() ? ", lsfg fifo" : "");
     ci.clipped = VK_TRUE;
     if (!check(p_vkCreateSwapchainKHR(g_device, &ci, nullptr, &g_swapchain), "vkCreateSwapchainKHR")) return false;
     uint32_t n = 0;
@@ -804,6 +808,7 @@ bool make_swapchain() {
     p_vkGetSwapchainImagesKHR(g_device, g_swapchain, &n, g_sc_images.data());
     g_sc_extent = extent;
     g_sc_transform = ci.preTransform;
+    g_sc_present_mode = ci.presentMode;
     if (n > 8) log("nvn/vk: %u swapchain images: more than the 8 present semaphores (nvn_frames.cpp)", n);
     bool drawn = pass && present_pass_targets(g_sc_format, g_sc_images, extent, ci.preTransform);
     if (pass && !drawn && present_pass_failed()) {  // the pass is out: an upright swapchain for the blit
@@ -831,6 +836,8 @@ VkSwapchainKHR vk_swapchain() { return g_swapchain; }
 const std::vector<VkImage>& vk_swapchain_images() { return g_sc_images; }
 VkExtent2D vk_swapchain_extent() { return g_sc_extent; }
 VkFormat vk_swapchain_format() { return g_sc_format; }
+VkPresentModeKHR vk_swapchain_present_mode() { return g_sc_present_mode; }
+bool vk_has_display_timing() { return g_past_timing != nullptr; }
 bool vk_depth_clip_control() { return g_depth_clip_control; }
 bool vk_indirect_count() { return g_indirect_count; }
 bool vk_list_restart() { return g_list_restart; }
@@ -1202,11 +1209,12 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
     if (use_lsfg && !g_lsfg_was_on) {
         g_lsfg_was_on = true;
         if (async_gpu()) frame_wait_all();
-        if (g_sc_images.size() < 4 && !make_swapchain()) return;
+        if ((g_sc_images.size() < 4 || g_sc_present_mode != VK_PRESENT_MODE_FIFO_KHR) && !make_swapchain()) return;
         lsfg_resume();
     } else if (!use_lsfg && g_lsfg_was_on) {
         g_lsfg_was_on = false;
         lsfg_flush_and_pause();
+        if (!std::getenv("NX_FIFO") && g_sc_present_mode == VK_PRESENT_MODE_FIFO_KHR) make_swapchain();
     }
 
     static uint64_t probes = 0;

@@ -390,11 +390,15 @@ void pacer_thread_fn() {
 #endif
     plat::perf_hint_thread();
     uint32_t consecutive_errors = 0;
+    uint32_t present_id = 0;
 
     while (true) {
         uint64_t expected_gen = 0;
         uint32_t frame_idx = 0;
         uint64_t target_ns = 0;
+        float batch_target_fps = 60.0f;
+        bool use_hw_fifo = false;
+        bool use_desired_time = false;
         {
             std::unique_lock<std::mutex> lk(g_pacer.mtx);
             g_pacer.in_present_step = false;
@@ -410,16 +414,27 @@ void pacer_thread_fn() {
             expected_gen = g_pacer.generation;
             frame_idx = g_pacer.next_index;
             target_ns = g_pacer.batch.schedule_ns[frame_idx];
+            batch_target_fps = g_pacer.batch.target_out_fps;
 
-            // Wait cleanly until the scheduled presentation timestamp (wake early if superseded or paused).
-            uint64_t now = plat::monotonic_ns();
-            if (target_ns > now + 600'000ull) {
-                const uint64_t sleep_ns = target_ns - now - 600'000ull;
-                g_pacer.cv.wait_for(lk, std::chrono::nanoseconds(sleep_ns), [&] {
-                    return g_pacer.stop || g_pacer.paused || g_pacer.generation != expected_gen;
-                });
-                if (g_pacer.stop) break;
-                if (g_pacer.paused || g_pacer.generation != expected_gen) continue;
+            const bool fifo = (vk_swapchain_present_mode() == VK_PRESENT_MODE_FIFO_KHR);
+            const float cur_hz = plat::display_refresh_hz();
+            const bool fifo_direct = fifo && (cur_hz > 1.0f && cur_hz <= batch_target_fps + 6.0f);
+            const bool hw_timing = fifo && vk_has_display_timing();
+            use_hw_fifo = fifo_direct || hw_timing;
+            use_desired_time = hw_timing && !fifo_direct && frame_idx > 0;
+
+            // On Android FIFO (direct 60Hz lock or VK_GOOGLE_display_timing), submit straight to SurfaceFlinger's
+            // FIFO queue without CPU sleep so hardware VSync paces every generated + real frame with 0% drops!
+            if (!use_hw_fifo) {
+                uint64_t now = plat::monotonic_ns();
+                if (target_ns > now + 600'000ull) {
+                    const uint64_t sleep_ns = target_ns - now - 600'000ull;
+                    g_pacer.cv.wait_for(lk, std::chrono::nanoseconds(sleep_ns), [&] {
+                        return g_pacer.stop || g_pacer.paused || g_pacer.generation != expected_gen;
+                    });
+                    if (g_pacer.stop) break;
+                    if (g_pacer.paused || g_pacer.generation != expected_gen) continue;
+                }
             }
             if (g_pacer.paused || g_pacer.generation != expected_gen || !g_pacer.batch.valid ||
                 frame_idx >= g_pacer.batch.frame_count)
@@ -427,9 +442,11 @@ void pacer_thread_fn() {
             g_pacer.in_present_step = true;
         }
 
-        // Fine sub-millisecond timing trim without holding any locks.
-        while (plat::monotonic_ns() < target_ns) {
-            std::this_thread::yield();
+        // Fine sub-millisecond timing trim only when CPU-pacing (non-FIFO / desktop).
+        if (!use_hw_fifo) {
+            while (plat::monotonic_ns() < target_ns) {
+                std::this_thread::yield();
+            }
         }
 
         if (plat::window_minimized() || g_pacer.swapchain_remake.load(std::memory_order_acquire)) {
@@ -596,6 +613,13 @@ void pacer_thread_fn() {
             pi.swapchainCount = 1;
             pi.pSwapchains = &sc;
             pi.pImageIndices = &sc_index;
+            VkPresentTimeGOOGLE when{++present_id, use_desired_time ? target_ns : 0ull};
+            VkPresentTimesInfoGOOGLE times{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
+            if (use_desired_time) {
+                times.swapchainCount = 1;
+                times.pTimes = &when;
+                pi.pNext = &times;
+            }
             std::lock_guard<std::mutex> qlk(vk_queue_lock());
             pr = p_vkQueuePresentKHR(vk_queue(), &pi);
             presented = (pr >= 0);
@@ -1010,6 +1034,7 @@ bool lsfg_record_compute(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     out.views[produced] = ri.alt_view ? ri.alt_view : ri.view;
     out.schedule_ns[produced] = produced > 0 ? plan.schedule_ns[produced] : now_ns;
     out.is_generated[produced] = false;
+    out.target_out_fps = float(plan.orig_fps * double(plan.active_mult));
     out.valid = true;
 
     // Update statistics snapshot (native frame count is tracked strictly separately from generated presents).
