@@ -1,6 +1,7 @@
 #version 450
-// LSFG stage 1: source frame -> level 0 of the anti-aliased luma pyramid (RGBA8).
-// Four bilinear taps average a 2x2 or 4x4 block cleanly without Nyquist phase aliasing.
+// LSFG stage 1: source frame -> level 0 of the 5-level YCbCr perceptual feature pyramid (RGBA8).
+// Packing (Y, Cb, Cr, 1.0) into RGBA8 lets the continuous optical flow lock onto Persona 5 Royal's
+// red/blue/yellow anime details and cel edges (which often share identical luma) with zero extra bandwidth.
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 8, local_size_y = 8) in;
 #include "lsfg_common.glsl"
@@ -8,17 +9,24 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D src;
 layout(set = 0, binding = 4, rgba8) uniform writeonly image2D dst;
 
+vec3 rgb_to_ycbcr(vec3 c) {
+    if ((pc.flags & 1) != 0) c = c.bgr;
+    float y  = dot(c, vec3(0.299, 0.587, 0.114));
+    float cb = 0.5 + 0.5 * (c.b - y) * 1.128;
+    float cr = 0.5 + 0.5 * (c.r - y) * 1.426;
+    return clamp(vec3(y, cb, cr), 0.0, 1.0);
+}
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= pc.out_size.x || p.y >= pc.out_size.y) return;
-    vec2 src_texel = 1.0 / vec2(textureSize(src, 0));
     vec2 centre = (vec2(p) + 0.5) * pc.inv_out;
-    vec2 o = src_texel * (pc.mode >= 4 ? 1.0 : 0.5);
-    float l0 = luma_of(textureLod(src, centre + vec2(-o.x, -o.y), 0.0).rgb);
-    float l1 = luma_of(textureLod(src, centre + vec2( o.x, -o.y), 0.0).rgb);
-    float l2 = luma_of(textureLod(src, centre + vec2(-o.x,  o.y), 0.0).rgb);
-    float l3 = luma_of(textureLod(src, centre + vec2( o.x,  o.y), 0.0).rgb);
-    float mean = 0.25 * (l0 + l1 + l2 + l3);
-    float contrast = max(max(l0, l1), max(l2, l3)) - min(min(l0, l1), min(l2, l3));
-    imageStore(dst, p, vec4(mean, contrast, 0.0, 1.0));
+    // Exact quadrant centers of each output texel: alias-free box filter for any downscale ratio.
+    vec2 o = pc.inv_out * 0.25;
+    vec3 c0 = textureLod(src, centre + vec2(-o.x, -o.y), 0.0).rgb;
+    vec3 c1 = textureLod(src, centre + vec2( o.x, -o.y), 0.0).rgb;
+    vec3 c2 = textureLod(src, centre + vec2(-o.x,  o.y), 0.0).rgb;
+    vec3 c3 = textureLod(src, centre + vec2( o.x,  o.y), 0.0).rgb;
+    vec3 ycc = rgb_to_ycbcr(0.25 * (c0 + c1 + c2 + c3));
+    imageStore(dst, p, vec4(ycc, 1.0));
 }

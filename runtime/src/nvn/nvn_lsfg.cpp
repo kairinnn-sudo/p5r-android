@@ -1091,7 +1091,7 @@ bool lsfg_record_compute(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
         g_stats.latency_ms = float(plan.estimated_latency_ms);
         g_stats.vram_bytes = g_engine.vram_bytes();
         g_log_frames++;
-        if (g_log_frames % 120 == 0) {
+        if (g_log_frames == 30 || g_log_frames % 120 == 0) {
             log("lsfg: orig %.1f fps, gen %.1f fps, out %.1f fps (%.2fx, active %ux/%ux), gpu %.2f ms, lat %.1f ms, "
                 "vram %.1f MB, dropped %llu%s",
                 g_stats.orig_fps, g_stats.gen_fps, g_stats.out_fps, g_stats.ratio, g_stats.active_mult,

@@ -60,7 +60,7 @@ struct Caps {
 
 class Engine {
 public:
-    static constexpr uint32_t kLevels = 4;
+    static constexpr uint32_t kLevels = 5;
     static constexpr uint32_t kMaxOutputs = 3;  // 4x: three intermediate frames
 
     // `timestamp_valid_bits`: of the queue family the command buffers go to (0: no GPU timing).
@@ -89,7 +89,7 @@ public:
     // Builds the pyramid of the new frame and, when a previous frame exists, the flow and `count` intermediate frames
     // at times alphas[0..count). Returns the number of intermediate frames written (0 for the first frame of a pair).
     uint32_t record(VkCommandBuffer cb, const float* alphas, uint32_t count);
-    void reset_history() { have_prev_ = false; }
+    void reset_history() { have_prev_ = false; have_flow_ = false; }
     bool has_history() const { return have_prev_; }
 
     // Output k of the most recently recorded frame (double-buffered by parity so frame N+1 compute never races
@@ -137,13 +137,13 @@ private:
     uint64_t query_frame_[kQuerySlots] = {};  // the frame recorded into each slot (0: none pending)
     double gpu_ms_ = -1.0;
 
-    // Images: two inputs, two pyramids, and two output banks (alternating by parity) so present never races compute.
-    Image in_[2], pyr_[2][kLevels], flow_lvl_[kLevels], flow_f_, out_[2][kMaxOutputs];
+    // Images: two inputs, two pyramids, double-buffered filtered flow (for temporal prior), and two output banks.
+    Image in_[2], pyr_[2][kLevels], flow_lvl_[kLevels], flow_tmp_, flow_f_[2], out_[2][kMaxOutputs];
     VkBuffer scene_buf_ = VK_NULL_HANDLE;
     VkDeviceMemory scene_mem_ = VK_NULL_HANDLE;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     struct Sets {
-        VkDescriptorSet luma, down[kLevels], flow[kLevels], filter, scene, synth[kMaxOutputs];
+        VkDescriptorSet luma, down[kLevels], flow[kLevels], filter_h, filter_v, scene, synth[kMaxOutputs];
     } sets_[2]{};  // by the current frame's parity
 
     uint32_t width_ = 0, height_ = 0, outputs_ = 0, lw_[kLevels] = {}, lh_[kLevels] = {};
@@ -152,6 +152,7 @@ private:
     bool swap_rb_ = false;
     uint32_t cur_ = 0;  // the parity of the frame being recorded
     bool have_prev_ = false;
+    bool have_flow_ = false;
     uint64_t frames_ = 0, vram_bytes_ = 0;
 };
 

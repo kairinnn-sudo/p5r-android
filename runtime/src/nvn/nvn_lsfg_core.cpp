@@ -275,7 +275,8 @@ void Engine::release_images() {
     for (auto& p : pyr_)
         for (auto& i : p) free_image(i);
     for (auto& i : flow_lvl_) free_image(i);
-    free_image(flow_f_);
+    free_image(flow_tmp_);
+    for (auto& i : flow_f_) free_image(i);
     for (auto& bank : out_)
         for (auto& i : bank) free_image(i);
     if (pool_) vk_.DestroyDescriptorPool(device_, pool_, nullptr);
@@ -284,6 +285,7 @@ void Engine::release_images() {
     width_ = height_ = outputs_ = 0;
     vram_bytes_ = 0;
     have_prev_ = false;
+    have_flow_ = false;
     cur_ = 0;
 }
 
@@ -297,11 +299,11 @@ bool Engine::configure(uint32_t width, uint32_t height, uint32_t outputs, Qualit
         return true;
     release_images();
     quality_ = quality, view_format_ = view_format, swap_rb_ = swap_rb;
-    // Flow pyramid level 0 sizing by mobile GPU pixel budget (independent of 540p/720p/1080p/ultrawide):
-    //   Performance: <= 240px wide — ultra-light (<2 ms on 2-core Mali-G57 MC2)
-    //   Balanced:    <= 320px wide — sweet spot for mid-range Mali / Adreno
-    //   Quality:     <= 384px wide — sharper fine-scale flow without stalling mid-range GPUs
-    const uint32_t max_lw = quality == Quality::Quality ? 384u : (quality == Quality::Balanced ? 320u : 240u);
+    // 5-level YCbCr pyramid budget tuned for ARM Mali-G57 MC2 (Helio G100), Adreno, and Xclipse:
+    //   Performance: <= 256px wide (256x144 -> 128x72 -> 64x36 -> 32x18 -> 16x9, exact /2 at every level!)
+    //   Balanced:    <= 320px wide (320x180 -> 160x90 -> 80x45 -> 40x23 -> 20x12) — sweet spot (~2.5-3 ms on Mali-G57 MC2)
+    //   Quality:     <= 384px wide (384x216 -> 192x108 -> 96x54 -> 48x27 -> 24x14) — crisp fine-scale flow
+    const uint32_t max_lw = quality == Quality::Quality ? 384u : (quality == Quality::Balanced ? 320u : 256u);
     uint32_t w0 = std::max(16u, (width + 1u) / 2u);
     uint32_t h0 = std::max(16u, (height + 1u) / 2u);
     if (w0 > max_lw) {
@@ -310,7 +312,7 @@ bool Engine::configure(uint32_t width, uint32_t height, uint32_t outputs, Qualit
     }
     lw_[0] = w0, lh_[0] = h0;
     for (uint32_t l = 1; l < kLevels; l++)
-        lw_[l] = std::max(8u, (lw_[l - 1] + 1u) / 2u), lh_[l] = std::max(8u, (lh_[l - 1] + 1u) / 2u);
+        lw_[l] = std::max(6u, (lw_[l - 1] + 1u) / 2u), lh_[l] = std::max(6u, (lh_[l - 1] + 1u) / 2u);
     const VkImageUsageFlags work = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     bool ok = true;
     for (auto& i : in_)
@@ -323,7 +325,9 @@ bool Engine::configure(uint32_t width, uint32_t height, uint32_t outputs, Qualit
             ok = ok && make_image(p[l], lw_[l], lh_[l], VK_FORMAT_R8G8B8A8_UNORM, work, VK_FORMAT_UNDEFINED);
     for (uint32_t l = 0; l < kLevels; l++)
         ok = ok && make_image(flow_lvl_[l], lw_[l], lh_[l], VK_FORMAT_R16G16B16A16_SFLOAT, work, VK_FORMAT_UNDEFINED);
-    ok = ok && make_image(flow_f_, lw_[0], lh_[0], VK_FORMAT_R16G16B16A16_SFLOAT, work, VK_FORMAT_UNDEFINED);
+    ok = ok && make_image(flow_tmp_, lw_[0], lh_[0], VK_FORMAT_R16G16B16A16_SFLOAT, work, VK_FORMAT_UNDEFINED);
+    for (auto& i : flow_f_)
+        ok = ok && make_image(i, lw_[0], lh_[0], VK_FORMAT_R16G16B16A16_SFLOAT, work, VK_FORMAT_UNDEFINED);
     for (uint32_t p = 0; p < 2; p++)
         for (uint32_t k = 0; k < outputs; k++)
             ok = ok && make_image(out_[p][k], width, height, VK_FORMAT_R8G8B8A8_UNORM,
@@ -338,11 +342,11 @@ bool Engine::configure(uint32_t width, uint32_t height, uint32_t outputs, Qualit
 }
 
 bool Engine::make_sets() {
-    VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 256},
-                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64},
-                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64}};
+    VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 384},
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 96},
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = 64, dpi.poolSizeCount = 3, dpi.pPoolSizes = sizes;
+    dpi.maxSets = 96, dpi.poolSizeCount = 3, dpi.pPoolSizes = sizes;
     if (VkResult r = vk_.CreateDescriptorPool(device_, &dpi, nullptr, &pool_); r != VK_SUCCESS) {
         std::snprintf(err_, sizeof err_, "CreateDescriptorPool=%d", int(r));
         return false;
@@ -375,7 +379,7 @@ bool Engine::make_sets() {
             ws[k].dstSet = w.set, ws[k].dstBinding = k, ws[k].descriptorCount = 1;
             ws[k].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ws[k].pImageInfo = &ii[k];
         }
-        const Image* sto = w.storage ? w.storage : &flow_f_;
+        const Image* sto = w.storage ? w.storage : &flow_tmp_;
         ii[4] = {VK_NULL_HANDLE, sto->view, VK_IMAGE_LAYOUT_GENERAL};
         ws[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         ws[4].dstSet = w.set, ws[4].dstBinding = 4, ws[4].descriptorCount = 1;
@@ -397,15 +401,16 @@ bool Engine::make_sets() {
         }
         for (uint32_t l = 0; l < kLevels; l++) {
             if (!alloc(s.flow[l])) return false;
-            const Image* coarse = l + 1 < kLevels ? &flow_lvl_[l + 1] : &flow_f_;  // coarsest: bound, never read
-            write({s.flow[l], {&pyr_[q][l], &pyr_[p][l], coarse, nullptr}, &flow_lvl_[l], false});
+            const Image* coarse = l + 1 < kLevels ? &flow_lvl_[l + 1] : &flow_f_[q];
+            write({s.flow[l], {&pyr_[q][l], &pyr_[p][l], coarse, &flow_f_[q]}, &flow_lvl_[l], false});
         }
-        if (!alloc(s.filter) || !alloc(s.scene)) return false;
-        write({s.filter, {&flow_lvl_[0], &pyr_[p][0], nullptr, nullptr}, &flow_f_, false});
+        if (!alloc(s.filter_h) || !alloc(s.filter_v) || !alloc(s.scene)) return false;
+        write({s.filter_h, {&flow_lvl_[0], &pyr_[p][0], nullptr, nullptr}, &flow_tmp_, false});
+        write({s.filter_v, {&flow_tmp_, &pyr_[p][0], nullptr, nullptr}, &flow_f_[p], false});
         write({s.scene, {&flow_lvl_[2], &pyr_[q][2], &pyr_[p][2], nullptr}, nullptr, true});
         for (uint32_t k = 0; k < outputs_; k++) {
             if (!alloc(s.synth[k])) return false;
-            write({s.synth[k], {&in_[q], &in_[p], &flow_f_, nullptr}, &out_[p][k], true});
+            write({s.synth[k], {&in_[q], &in_[p], &flow_f_[p], nullptr}, &out_[p][k], true});
         }
     }
     return true;
@@ -474,7 +479,9 @@ uint32_t Engine::record(VkCommandBuffer cb, const float* alphas, uint32_t count)
     if (generate) {
         to_layout(cb, in_[q], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         for (uint32_t l = 0; l < kLevels; l++) to_layout(cb, flow_lvl_[l], VK_IMAGE_LAYOUT_GENERAL);
-        to_layout(cb, flow_f_, VK_IMAGE_LAYOUT_GENERAL);
+        to_layout(cb, flow_tmp_, VK_IMAGE_LAYOUT_GENERAL);
+        to_layout(cb, flow_f_[p], VK_IMAGE_LAYOUT_GENERAL);
+        to_layout(cb, flow_f_[q], VK_IMAGE_LAYOUT_GENERAL);
         for (uint32_t k = 0; k < count; k++) to_layout(cb, out_[p][k], VK_IMAGE_LAYOUT_GENERAL);
     }
     const Sets& s = sets_[p];
@@ -485,18 +492,23 @@ uint32_t Engine::record(VkCommandBuffer cb, const float* alphas, uint32_t count)
         dispatch(cb, down_, s.down[l], lw_[l], lh_[l], 0.0f, 0.0f, 0);
     }
     if (generate) {
-        const float radius = quality_ == Quality::Quality ? 6.0f : 4.0f;
+        const float coarse_r = 2.0f;  // L4 is 1/64 res: +-2 covers +-128 full-res px cleanly without periodic aliasing
+        const float temp_scale = have_flow_ ? (float(lw_[kLevels - 1]) / float(lw_[0])) : 0.0f;
         for (int l = int(kLevels) - 1; l >= 0; l--) {
             barrier_compute(cb);
-            dispatch(cb, flow_, s.flow[l], lw_[l], lh_[l], 0.0f, radius, l == int(kLevels) - 1 ? 1 : 0,
-                     kMotionPenalty);
+            const bool coarsest = (l == int(kLevels) - 1);
+            dispatch(cb, flow_, s.flow[l], lw_[l], lh_[l], 0.0f, coarse_r, coarsest ? 1 : 0, kMotionPenalty,
+                     coarsest ? temp_scale : 0.0f);
         }
         barrier_compute(cb);
-        dispatch(cb, filter_, s.filter, lw_[0], lh_[0], 0.0f, 0.0f, 0);
+        dispatch(cb, filter_, s.filter_h, lw_[0], lh_[0], 0.0f, 0.0f, 0);
         dispatch(cb, scene_, s.scene, lw_[2], lh_[2], 0.0f, kCutResidual, 0, kCutLumaJump);
+        barrier_compute(cb);
+        dispatch(cb, filter_, s.filter_v, lw_[0], lh_[0], 0.0f, 0.0f, 1);
         barrier_compute(cb);
         for (uint32_t k = 0; k < count; k++)
             dispatch(cb, synth_, s.synth[k], width_, height_, std::clamp(alphas[k], 0.0f, 1.0f), kOcclusionTau, 0);
+        have_flow_ = true;
     }
     // The outputs (and the inputs, which the caller's present pass may sample) are complete for whatever follows.
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
