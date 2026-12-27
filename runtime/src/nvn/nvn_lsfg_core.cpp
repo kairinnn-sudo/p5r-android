@@ -368,7 +368,9 @@ bool Engine::make_sets() {
         const Image* fallback_sampled = w.sampled[0] ? w.sampled[0] : &in_[0];
         for (uint32_t k = 0; k < 4; k++) {
             const Image* src = w.sampled[k] ? w.sampled[k] : fallback_sampled;
-            ii[k] = {sampler_, src->view, VK_IMAGE_LAYOUT_GENERAL};
+            const bool is_in = (src == &in_[0] || src == &in_[1]);
+            ii[k] = {sampler_, src->view,
+                     is_in ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL};
             ws[k] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             ws[k].dstSet = w.set, ws[k].dstBinding = k, ws[k].descriptorCount = 1;
             ws[k].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ws[k].pImageInfo = &ii[k];
@@ -466,11 +468,11 @@ uint32_t Engine::record(VkCommandBuffer cb, const float* alphas, uint32_t count)
             timed = true;
         }
     }
-    to_layout(cb, in_[p], VK_IMAGE_LAYOUT_GENERAL);
+    to_layout(cb, in_[p], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     for (uint32_t l = 0; l < kLevels; l++) to_layout(cb, pyr_[p][l], VK_IMAGE_LAYOUT_GENERAL);
     const bool generate = have_prev_ && count > 0 && in_[q].layout != VK_IMAGE_LAYOUT_UNDEFINED;
     if (generate) {
-        to_layout(cb, in_[q], VK_IMAGE_LAYOUT_GENERAL);
+        to_layout(cb, in_[q], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         for (uint32_t l = 0; l < kLevels; l++) to_layout(cb, flow_lvl_[l], VK_IMAGE_LAYOUT_GENERAL);
         to_layout(cb, flow_f_, VK_IMAGE_LAYOUT_GENERAL);
         for (uint32_t k = 0; k < count; k++) to_layout(cb, out_[p][k], VK_IMAGE_LAYOUT_GENERAL);

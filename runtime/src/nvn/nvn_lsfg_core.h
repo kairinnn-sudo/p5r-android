@@ -97,6 +97,8 @@ public:
     // SHADER_READ_ONLY_OPTIMAL so the present pass can sample them with optimal cache/compression.
     Image& output(uint32_t k) { return out_[cur_ ^ 1][k]; }
     Image& last_input() { return in_[cur_ ^ 1]; }
+    uint32_t next_parity() const { return cur_; }
+    uint32_t last_parity() const { return cur_ ^ 1; }
     void set_output_layout(uint32_t k, VkImageLayout layout) { out_[cur_ ^ 1][k].layout = layout; }
     void prepare_for_present(VkCommandBuffer cb, uint32_t count);
     VkBuffer scene_buffer() const { return scene_buf_; }

@@ -43,6 +43,7 @@ struct LsfgBatch {
     uint64_t schedule_ns[4] = {};
     bool is_generated[4] = {};
     float target_out_fps = 60.0f;
+    uint32_t parity = 0;          // 0 or 1: matches Engine's double-buffered in_[parity] / out_[parity] bank
     bool valid = false;
 };
 

@@ -93,6 +93,6 @@ void main() {
     float norm_bidir = bidir_err / (1.0 + 0.15 * length(v_out));
 
     float match_cost = min(center.z, fc[pick]);
-    float artifact_risk = clamp(max(match_cost * 3.5, max(spread * 0.15, norm_bidir * 0.10)), 0.0, 1.0);
+    float artifact_risk = clamp(max(match_cost * 2.5, max(spread * 0.10, norm_bidir * 0.07)), 0.0, 1.0);
     imageStore(dst, p, vec4(v_out, artifact_risk, center.w));
 }

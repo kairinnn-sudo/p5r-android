@@ -84,19 +84,21 @@ public:
         uint32_t mult = desired;
 
         // Evaluate GPU compute headroom and stale-subframe drop ratio for stability protection.
-        const double drop_ratio = win_scheduled_ >= 8 ? double(win_dropped_) / double(win_scheduled_) : 0.0;
+        // Higher multipliers (4x / 3x) step down automatically when overloaded, while keeping 2x active
+        // (never silently turning Frame Generation completely off to 1x when the user enabled it).
+        const double drop_ratio = win_scheduled_ >= 12 ? double(win_dropped_) / double(win_scheduled_) : 0.0;
         const double gpu_budget_ratio = (gpu_ms > 0.0) ? (gpu_ms / period_ms) : 0.0;
         const bool overloaded =
-            (cfg.adaptive && (gpu_budget_ratio > 0.42 || gpu_ms > 15.0 || drop_ratio > 0.25)) ||
-            (!cfg.adaptive && (gpu_budget_ratio > 0.78 || gpu_ms > 24.0 || drop_ratio > 0.55));
-        const bool clean = (gpu_budget_ratio < 0.24 && gpu_ms < 10.0 && drop_ratio < 0.06);
+            (cfg.adaptive && (gpu_budget_ratio > 0.45 || gpu_ms > 15.0 || drop_ratio > 0.35)) ||
+            (!cfg.adaptive && (gpu_budget_ratio > 0.78 || gpu_ms > 24.0 || drop_ratio > 0.60));
+        const bool clean = (gpu_budget_ratio < 0.25 && gpu_ms < 10.0 && drop_ratio < 0.08);
 
         if (overloaded) {
             clean_start_ns_ = 0;
             if (overload_streak_ == 0) overload_start_ns_ = now_ns;
             overload_streak_++;
             const bool sustained = (overload_streak_ >= 12) || (now_ns >= overload_start_ns_ + 500'000'000ull);
-            if (sustained && now_ns >= cooldown_until_ns_ && stability_cap_ > 1) {
+            if (sustained && now_ns >= cooldown_until_ns_ && stability_cap_ > 2) {
                 stability_cap_--;
                 overload_streak_ = 0;
                 overload_start_ns_ = 0;

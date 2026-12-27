@@ -327,6 +327,7 @@ struct PacerState {
 
     uint64_t generation = 0;
     LsfgBatch batch{};
+    LsfgBatch queued_batch{};
     uint32_t next_index = 0;
 
     // Cached swapchain image if a new native frame arrived while vkAcquireNextImageKHR was running.
@@ -402,14 +403,34 @@ void pacer_thread_fn() {
         {
             std::unique_lock<std::mutex> lk(g_pacer.mtx);
             g_pacer.in_present_step = false;
+            // Promote the queued next-parity batch as soon as the active batch finishes its real frame.
+            if ((!g_pacer.batch.valid || g_pacer.next_index >= g_pacer.batch.frame_count) &&
+                g_pacer.queued_batch.valid) {
+                g_pacer.batch = g_pacer.queued_batch;
+                g_pacer.queued_batch.valid = false;
+                g_pacer.generation++;
+                g_pacer.batch.generation = g_pacer.generation;
+                g_pacer.next_index = 0;
+            }
             g_pacer.cv.notify_all();
 
-            // Wait until we have a valid unpresented frame in the current batch and are not paused.
+            // Wait until we have a valid unpresented frame in the current or queued batch and are not paused.
             g_pacer.cv.wait(lk, [] {
-                return g_pacer.stop || (!g_pacer.paused && g_pacer.batch.valid &&
-                                        g_pacer.next_index < g_pacer.batch.frame_count);
+                return g_pacer.stop || (!g_pacer.paused &&
+                                        ((g_pacer.batch.valid && g_pacer.next_index < g_pacer.batch.frame_count) ||
+                                         g_pacer.queued_batch.valid));
             });
             if (g_pacer.stop) break;
+            if ((!g_pacer.batch.valid || g_pacer.next_index >= g_pacer.batch.frame_count) &&
+                g_pacer.queued_batch.valid) {
+                g_pacer.batch = g_pacer.queued_batch;
+                g_pacer.queued_batch.valid = false;
+                g_pacer.generation++;
+                g_pacer.batch.generation = g_pacer.generation;
+                g_pacer.next_index = 0;
+                g_pacer.cv.notify_all();
+            }
+            if (!g_pacer.batch.valid || g_pacer.next_index >= g_pacer.batch.frame_count) continue;
 
             expected_gen = g_pacer.generation;
             frame_idx = g_pacer.next_index;
@@ -804,6 +825,7 @@ void lsfg_flush_and_pause() {
     g_pacer.paused = true;
     g_pacer.generation++;
     g_pacer.batch.valid = false;
+    g_pacer.queued_batch.valid = false;
     g_pacer.has_pending_acquire = false;
     g_pacer.cv.notify_all();
     if (g_pacer.running) {
@@ -844,6 +866,7 @@ void lsfg_shutdown() {
         g_pacer.paused = true;
         g_pacer.generation++;
         g_pacer.batch.valid = false;
+        g_pacer.queued_batch.valid = false;
         g_pacer.cv.notify_all();
     }
     if (g_pacer.worker.joinable()) g_pacer.worker.join();
@@ -880,6 +903,7 @@ bool lsfg_prepare_frame(const GpuImage& src, const int32_t* crop) {
             std::unique_lock<std::mutex> lk(g_pacer.mtx);
             g_pacer.generation++;
             g_pacer.batch.valid = false;
+            g_pacer.queued_batch.valid = false;
             g_pacer.cv.notify_all();
             if (g_pacer.running) {
                 g_pacer.cv.wait(lk, [] { return !g_pacer.in_present_step; });
@@ -916,6 +940,7 @@ bool lsfg_prepare_frame(const GpuImage& src, const int32_t* crop) {
         } else if (VkDescriptorSetLayout lay = present_pass_set_layout(); lay && lay != g_pacer.vk.desc_layout) {
             g_pacer.generation++;
             g_pacer.batch.valid = false;
+            g_pacer.queued_batch.valid = false;
             if (g_pacer.running) {
                 g_pacer.cv.wait(lk, [] { return !g_pacer.in_present_step; });
             }
@@ -930,27 +955,39 @@ bool lsfg_prepare_frame(const GpuImage& src, const int32_t* crop) {
 void lsfg_begin_frame() {
     uint32_t prev_scheduled = 0;
     uint32_t prev_dropped = 0;
+    const uint32_t target_parity = g_engine.next_parity();
     {
         std::unique_lock<std::mutex> lk(g_pacer.mtx);
-        // Gentle display backpressure: if lsfg-pacer is actively presenting a frame from the previous batch
-        // (especially the real frame), wait briefly (up to 10 ms) so real frames are not dropped prematurely.
+        // Because Engine double-buffers both in_[2] and out_[2][k], Frame N+1 (parity 1) can record without
+        // cancelling Frame N (parity 0) while lsfg-pacer finishes presenting Frame N's real frame on FIFO!
+        // We only wait/cancel if lsfg-pacer is still using the SAME parity bank we are about to overwrite.
         if (g_pacer.running && g_pacer.batch.valid && g_pacer.next_index < g_pacer.batch.frame_count &&
-            g_pacer.in_present_step) {
-            g_pacer.cv.wait_for(lk, std::chrono::milliseconds(10), [] {
-                return g_pacer.stop || g_pacer.paused || !g_pacer.in_present_step ||
-                       g_pacer.next_index >= g_pacer.batch.frame_count;
+            g_pacer.batch.parity == target_parity) {
+            g_pacer.cv.wait_for(lk, std::chrono::milliseconds(35), [&] {
+                return g_pacer.stop || g_pacer.paused || !g_pacer.batch.valid ||
+                       g_pacer.next_index >= g_pacer.batch.frame_count || g_pacer.batch.parity != target_parity;
             });
-        }
-        if (g_pacer.batch.valid) {
-            prev_scheduled = g_pacer.batch.frame_count;
-            if (g_pacer.next_index < g_pacer.batch.frame_count) {
-                prev_dropped = g_pacer.batch.frame_count - g_pacer.next_index;
+            if (g_pacer.batch.valid && g_pacer.batch.parity == target_parity) {
+                prev_scheduled += g_pacer.batch.frame_count;
+                if (g_pacer.next_index < g_pacer.batch.frame_count) {
+                    prev_dropped += g_pacer.batch.frame_count - g_pacer.next_index;
+                }
+                g_pacer.generation++;
+                g_pacer.batch.valid = false;
+                g_pacer.next_index = 0;
+                g_pacer.cv.notify_all();
             }
+        } else if (g_pacer.batch.valid && g_pacer.next_index >= g_pacer.batch.frame_count) {
+            // Active batch already finished cleanly with 0 drops.
+            prev_scheduled += g_pacer.batch.frame_count;
+            g_pacer.batch.valid = false;
         }
-        g_pacer.generation++;
-        g_pacer.batch.valid = false;
-        g_pacer.next_index = 0;
-        g_pacer.cv.notify_all();
+        // If an unstarted queued_batch would collide with target_parity (or is stale), drop only that queued batch.
+        if (g_pacer.queued_batch.valid && g_pacer.queued_batch.parity == target_parity) {
+            prev_scheduled += g_pacer.queued_batch.frame_count;
+            prev_dropped += g_pacer.queued_batch.frame_count;
+            g_pacer.queued_batch.valid = false;
+        }
     }
     if (prev_scheduled > 0) {
         g_ctrl.note_batch_outcome(prev_scheduled, prev_dropped);
@@ -1013,15 +1050,12 @@ bool lsfg_record_compute(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     g_engine.prepare_for_present(cb, produced);
 
     // Populate the batch descriptor (generated intermediates first in temporal order, then the real frame).
-    {
-        std::lock_guard<std::mutex> lk(g_pacer.mtx);
-        out.generation = g_pacer.generation;
-    }
     out.origin_ns = origin_ns;
     out.width = uint32_t(cw);
     out.height = uint32_t(ch);
     out.view_format = view_fmt;
     out.frame_count = produced + 1u;
+    out.parity = g_engine.last_parity();
     for (uint32_t k = 0; k < produced; k++) {
         lsfg::Image& gi = g_engine.output(k);
         out.images[k] = gi.image;
@@ -1074,9 +1108,15 @@ void lsfg_publish_batch(const LsfgBatch& batch) {
     if (!batch.valid) return;
     std::lock_guard<std::mutex> lk(g_pacer.mtx);
     if (g_pacer.paused || g_pacer.stop) return;
-    g_pacer.batch = batch;
-    g_pacer.batch.generation = g_pacer.generation;
-    g_pacer.next_index = 0;
+    if (!g_pacer.batch.valid || g_pacer.next_index >= g_pacer.batch.frame_count) {
+        g_pacer.batch = batch;
+        g_pacer.generation++;
+        g_pacer.batch.generation = g_pacer.generation;
+        g_pacer.next_index = 0;
+    } else {
+        // Active batch (opposite parity) is still finishing its real frame: queue cleanly behind it!
+        g_pacer.queued_batch = batch;
+    }
     g_pacer.cv.notify_one();
 }
 
